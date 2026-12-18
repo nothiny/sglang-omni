@@ -65,6 +65,8 @@ public:
   // An embedding table used as the output projection.
   mlx::core::array TiedProjection(const mlx::core::array &x,
                                   const std::string &prefix) const;
+  // Drops a linear layer's weight, scales, biases, and bias once fused.
+  void EraseLinear(const std::string &prefix);
 
 private:
   WeightMap weights_;

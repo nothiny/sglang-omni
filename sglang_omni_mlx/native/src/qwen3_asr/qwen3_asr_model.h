@@ -49,14 +49,23 @@ public:
 private:
   Qwen3ASR(const nlohmann::json &config,
            const std::filesystem::path &model_directory);
-  mlx::core::array Conv2d(const mlx::core::array &x,
-                          const std::string &prefix) const;
-  mlx::core::array AudioEncoderLayer(const mlx::core::array &x,
-                                     int layer) const;
+  mlx::core::array Conv2dGelu(const mlx::core::array &x,
+                              const std::string &prefix) const;
+  mlx::core::array AudioEncoderLayer(
+      const mlx::core::array &x, int layer,
+      const std::vector<std::pair<int, int>> &window_bounds) const;
+
+  struct FusedAudioQkv {
+    mlx::core::array weight;
+    mlx::core::array bias;
+  };
 
   AudioEncoderConfig audio_;
   omni_common::Checkpoint checkpoint_;
   omni_common::Qwen3Decoder decoder_;
+  std::vector<FusedAudioQkv> fused_audio_qkv_;
+  mlx::core::array layer_norm_params_;
+  mlx::core::array sinusoidal_positions_;
 };
 
 } // namespace qwen3_asr

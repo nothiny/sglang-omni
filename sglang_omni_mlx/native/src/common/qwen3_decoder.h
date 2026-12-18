@@ -72,7 +72,7 @@ public:
   // when the prefix is empty; the output projection is output_projection
   // when the checkpoint has one (the tied table quantized apart from the
   // embedding), else the tied embedding table.
-  Qwen3Decoder(const omni_common::Checkpoint &checkpoint, std::string prefix,
+  Qwen3Decoder(omni_common::Checkpoint &checkpoint, std::string prefix,
                Qwen3DecoderConfig config);
 
   // Token ids [1, length] to embeddings [1, length, hidden].
@@ -106,6 +106,9 @@ public:
       const std::vector<std::vector<omni_common::KVCache> *> &row_caches) const;
   // Logits of the last position of the hidden states, [vocab].
   mlx::core::array LastLogits(const mlx::core::array &hidden_states) const;
+  // Greedy token id (uint32 scalar) of the last position of hidden_states.
+  mlx::core::array
+  ArgmaxLastLogits(const mlx::core::array &hidden_states) const;
   // Logits of every position of the hidden states, [length, vocab].
   mlx::core::array Logits(const mlx::core::array &hidden_states) const;
   // Continues the queued next token; leaves its successor queued when commit
@@ -148,7 +151,7 @@ private:
       const std::vector<std::vector<omni_common::KVCache> *> &row_caches) const;
   // Queries of the normed input, [batch, heads, length, head_dim], before
   // rotation.
-  mlx::core::array Queries(const mlx::core::array &normed,
+  mlx::core::array Queries(const mlx::core::array &normed, int layer,
                            const std::string &prefix) const;
   // The softmax scale of every layer's attention, 1 / sqrt(head_dim).
   float AttentionScale() const;
@@ -156,6 +159,7 @@ private:
   // head_dim], then plus the MLP of that.
   mlx::core::array AttentionOutputAndMlp(const mlx::core::array &x,
                                          const mlx::core::array &attended,
+                                         int layer,
                                          const std::string &prefix) const;
   mlx::core::array BatchLayer(const mlx::core::array &x, int layer,
                               BatchedKVCache &cache,
@@ -168,7 +172,7 @@ private:
   // One layer's keys, before rotation, and values of x, each [batch,
   // kv_heads, length, head_dim].
   std::pair<mlx::core::array, mlx::core::array>
-  UnrotatedKeysValues(const mlx::core::array &x,
+  UnrotatedKeysValues(const mlx::core::array &x, int layer,
                       const std::string &prefix) const;
   // Appends each row's slice of unrotated keys and values, [batch, kv_heads,
   // total, head_dim], to that row's cache at layer, the keys rotated at the
@@ -178,9 +182,29 @@ private:
       const std::vector<int> &row_lengths,
       const std::vector<std::vector<omni_common::KVCache> *> &row_caches) const;
 
+  struct FusedLinear {
+    mlx::core::array weight;
+    std::optional<mlx::core::array> scales;
+    std::optional<mlx::core::array> biases;
+    std::optional<mlx::core::array> bias;
+    QuantizationConfig quantization;
+  };
+
+  static std::optional<FusedLinear>
+  TryFuseLinear(const omni_common::Checkpoint &checkpoint,
+                const std::vector<std::string> &prefixes);
+  static FusedLinear SliceFusedRows(const FusedLinear &fused, int start_row,
+                                    int stop_row);
+  static mlx::core::array ProjectFused(const mlx::core::array &x,
+                                       const FusedLinear &fused);
+
   const omni_common::Checkpoint &checkpoint_;
   std::string prefix_;
   Qwen3DecoderConfig config_;
+  std::vector<std::optional<FusedLinear>> fused_qkv_;
+  std::vector<std::optional<FusedLinear>> fused_gate_up_;
+  mlx::core::array kernel_params_;
+  mlx::core::array rope_inv_freq_;
 };
 
 } // namespace omni_common

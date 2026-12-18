@@ -364,6 +364,14 @@ bool Checkpoint::Has(const std::string &name) const {
   return weights_.count(name) > 0;
 }
 
+void Checkpoint::EraseLinear(const std::string &prefix) {
+  weights_.erase(prefix + ".weight");
+  weights_.erase(prefix + ".scales");
+  weights_.erase(prefix + ".biases");
+  weights_.erase(prefix + ".bias");
+  quantization_by_prefix_.erase(prefix);
+}
+
 void Checkpoint::RequireShape(const std::string &name,
                               const mx::Shape &shape) const {
   if (Weight(name).shape() != shape) {
