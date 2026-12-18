@@ -1027,6 +1027,168 @@ void TestBatchedRows() {
   }
 }
 
+void AddQuantized4BitLinear(omni_common::WeightMap &weights, std::mt19937 &rng,
+                            const std::string &prefix, int out_features,
+                            int in_features, float scale) {
+  const mx::array fp = mx::astype(
+      RandomMatrix(rng, {out_features, in_features}, scale), mx::bfloat16);
+  const auto quantized = mx::quantize(fp, 64, 4);
+  weights.emplace(prefix + ".weight", quantized[0]);
+  weights.emplace(prefix + ".scales", quantized[1]);
+  weights.emplace(prefix + ".biases", quantized[2]);
+}
+
+void VerifyPlainBatchMatchesSerial(
+    const omni_common::Qwen3Decoder &decoder,
+    const std::vector<std::pair<std::vector<int>, int>> &cases,
+    std::string_view label) {
+  std::vector<std::vector<int>> expected(cases.size());
+  std::vector<omni_common::PrefilledSequence> sequences;
+  sequences.reserve(cases.size());
+  for (size_t i = 0; i < cases.size(); ++i) {
+    const mx::array prompt = PromptEmbeddings(decoder, cases[i].first);
+    expected[i] =
+        RunPlainDecode(decoder, prompt, cases[i].second,
+                       std::string(label) + " serial " + std::to_string(i));
+    std::vector<omni_common::KVCache> caches = decoder.NewCaches();
+    const mx::array first_token =
+        decoder.ArgmaxLastLogits(decoder.Forward(prompt, caches));
+    sequences.push_back({std::move(caches), prompt.shape(1), first_token});
+  }
+
+  std::vector<std::vector<int>> actual(cases.size());
+  std::vector<bool> finished(cases.size(), false);
+  decoder.DecodeGreedyBatch(sequences, [&](size_t index, int token_id) {
+    Require(!finished[index],
+            std::string(label) + ": finished row received extra token");
+    actual[index].push_back(token_id);
+    const bool done =
+        static_cast<int>(actual[index].size()) >= cases[index].second;
+    if (done) {
+      finished[index] = true;
+    } else {
+    }
+    return done;
+  });
+
+  for (size_t i = 0; i < cases.size(); ++i) {
+    Require(finished[i],
+            std::string(label) + " row " + std::to_string(i) + " unfinished");
+    RequireTokensEqual(actual[i], expected[i],
+                       std::string(label) + " row " + std::to_string(i));
+  }
+}
+
+void TestPlainDecodeGreedyBatchCompaction() {
+  {
+    const TargetModel model(117);
+    std::vector<omni_common::PrefilledSequence> empty;
+    model.decoder.DecodeGreedyBatch(empty, [](size_t, int) {
+      throw std::runtime_error("empty batch invoked accept");
+      return true;
+    });
+    VerifyPlainBatchMatchesSerial(model.decoder,
+                                  {
+                                      {{1, 5}, 2},
+                                      {{3, 8, 14, 2, 19, 5, 11}, 9},
+                                      {{2, 6, 4}, 1},
+                                      {{9, 1, 13, 7, 3}, 14},
+                                  },
+                                  "fp32 plain batch compaction");
+  }
+
+  {
+    constexpr int kQLayers = 2;
+    constexpr int kQHeads = 8;
+    constexpr int kQKvHeads = 8;
+    constexpr int kQHeadDim = 128;
+    constexpr int kQHidden = kQHeads * kQHeadDim;
+    constexpr int kQIntermediate = 1024;
+    constexpr int kQVocab = 160;
+
+    std::mt19937 rng(314);
+    omni_common::WeightMap weights;
+    weights.emplace(
+        "embed_tokens.weight",
+        mx::astype(RandomMatrix(rng, {kQVocab, kQHidden}, 0.4f), mx::bfloat16));
+    weights.emplace("norm.weight",
+                    mx::astype(NormWeights(rng, kQHidden), mx::bfloat16));
+    AddQuantized4BitLinear(weights, rng, "output_projection", kQVocab, kQHidden,
+                           0.35f);
+    for (int layer = 0; layer < kQLayers; ++layer) {
+      const std::string prefix = "layers." + std::to_string(layer);
+      weights.emplace(prefix + ".input_layernorm.weight",
+                      mx::astype(NormWeights(rng, kQHidden), mx::bfloat16));
+      weights.emplace(prefix + ".post_attention_layernorm.weight",
+                      mx::astype(NormWeights(rng, kQHidden), mx::bfloat16));
+      weights.emplace(prefix + ".self_attn.q_norm.weight",
+                      mx::astype(NormWeights(rng, kQHeadDim), mx::bfloat16));
+      weights.emplace(prefix + ".self_attn.k_norm.weight",
+                      mx::astype(NormWeights(rng, kQHeadDim), mx::bfloat16));
+      AddQuantized4BitLinear(weights, rng, prefix + ".self_attn.q_proj",
+                             kQHeads * kQHeadDim, kQHidden, 0.25f);
+      AddQuantized4BitLinear(weights, rng, prefix + ".self_attn.k_proj",
+                             kQKvHeads * kQHeadDim, kQHidden, 0.25f);
+      AddQuantized4BitLinear(weights, rng, prefix + ".self_attn.v_proj",
+                             kQKvHeads * kQHeadDim, kQHidden, 0.25f);
+      AddQuantized4BitLinear(weights, rng, prefix + ".self_attn.o_proj",
+                             kQHidden, kQHeads * kQHeadDim, 0.25f);
+      AddQuantized4BitLinear(weights, rng, prefix + ".mlp.gate_proj",
+                             kQIntermediate, kQHidden, 0.25f);
+      AddQuantized4BitLinear(weights, rng, prefix + ".mlp.up_proj",
+                             kQIntermediate, kQHidden, 0.25f);
+      AddQuantized4BitLinear(weights, rng, prefix + ".mlp.down_proj", kQHidden,
+                             kQIntermediate, 0.25f);
+    }
+
+    const nlohmann::json config_json = {
+        {"quantization", {{"group_size", 64}, {"bits", 4}}},
+    };
+    omni_common::Checkpoint checkpoint(std::move(weights), config_json);
+    omni_common::Qwen3DecoderConfig dec_cfg;
+    dec_cfg.num_hidden_layers = kQLayers;
+    dec_cfg.num_attention_heads = kQHeads;
+    dec_cfg.num_key_value_heads = kQKvHeads;
+    dec_cfg.head_dim = kQHeadDim;
+    dec_cfg.rms_norm_eps = kRmsNormEps;
+    dec_cfg.rope_theta = kRopeTheta;
+    dec_cfg.has_query_key_norm = true;
+    dec_cfg.traditional_rope = false;
+    dec_cfg.hidden_size = kQHidden;
+    dec_cfg.vocab_size = kQVocab;
+    omni_common::Qwen3Decoder qdecoder(checkpoint, "", dec_cfg);
+
+    // Exercise M >= 32 single-pass 4-bit QMM prefill, M = 6 MMA verify
+    // ArgmaxLogits, and 4 -> 3 -> 2 -> 1 dynamic batch compaction.
+    std::vector<int> long_prompt(36);
+    for (int i = 0; i < 36; ++i) {
+      long_prompt[static_cast<size_t>(i)] = (i * 7 + 3) % kQVocab;
+    }
+    {
+      std::vector<omni_common::KVCache> caches = qdecoder.NewCaches();
+      const mx::array hidden =
+          qdecoder.Forward(PromptEmbeddings(qdecoder, long_prompt), caches);
+      const mx::array slice6 = mx::slice(hidden, {0, 30, 0}, {1, 36, kQHidden});
+      const mx::array ref_ids = mx::argmax(qdecoder.Logits(slice6), -1);
+      const mx::array got_ids = qdecoder.ArgmaxLogits(slice6);
+      mx::eval({ref_ids, got_ids});
+      for (int i = 0; i < 6; ++i) {
+        Require(ref_ids.data<uint32_t>()[i] == got_ids.data<uint32_t>()[i],
+                "4-bit ArgmaxLogits M=6 mismatch");
+      }
+    }
+
+    VerifyPlainBatchMatchesSerial(qdecoder,
+                                  {
+                                      {{4, 11, 23}, 2},
+                                      {long_prompt, 7},
+                                      {{9, 17}, 1},
+                                      {{1, 8, 15, 22, 29, 36}, 11},
+                                  },
+                                  "4-bit bf16 plain batch compaction");
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1038,6 +1200,7 @@ int main() {
     TestPrefillAndPromptGuesses();
     TestAdaptiveProbeResumes();
     TestBatchedRows();
+    TestPlainDecodeGreedyBatchCompaction();
   } catch (const std::exception &error) {
     std::cerr << "dflash_draft_test failed: " << error.what() << "\n";
     return 1;

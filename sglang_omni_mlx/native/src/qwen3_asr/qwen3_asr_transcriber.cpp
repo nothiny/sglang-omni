@@ -609,7 +609,8 @@ TranscriptionResult Qwen3ASRTranscriber::TranscribeChunk(
     std::optional<mx::array> next_token;
     bool finished = false;
     if (guessed_count == 0) {
-      next_token = mx::argmax(model_.Decode(embeddings, caches));
+      next_token = model_.decoder().ArgmaxLastLogits(
+          model_.decoder().Forward(embeddings, caches));
     } else {
       // Note (XXXXRT666): the guesses ride in the prompt's pass; the logits
       // of the prompt's last position and of each guess check them.
@@ -620,11 +621,9 @@ TranscriptionResult Qwen3ASRTranscriber::TranscribeChunk(
                           1),
           caches);
       const int length = hidden_states.shape(1);
-      const mx::array predicted =
-          mx::argmax(model_.decoder().Logits(mx::slice(
-                         hidden_states, {0, length - guessed_count - 1, 0},
-                         {1, length, hidden_states.shape(2)})),
-                     -1);
+      const mx::array predicted = model_.decoder().ArgmaxLogits(
+          mx::slice(hidden_states, {0, length - guessed_count - 1, 0},
+                    {1, length, hidden_states.shape(2)}));
       mx::eval(predicted);
       const uint32_t *predicted_ids = predicted.data<uint32_t>();
       int accepted_count = 0;
@@ -727,11 +726,12 @@ Qwen3ASRTranscriber::PrefillRows(const std::vector<BatchRequest> &requests,
       std::vector<KVCache> caches = model_.NewCaches();
       std::vector<KVCache> draft_caches =
           draft_.has_value() ? draft_->NewCaches() : std::vector<KVCache>();
-      const mx::array first_token = mx::argmax(
+      const mx::array first_token =
           draft_.has_value()
-              ? model_.decoder().LastLogits(draft_->Prefill(
+              ? model_.decoder().ArgmaxLastLogits(draft_->Prefill(
                     model_.decoder(), prompt.embeddings, caches, draft_caches))
-              : model_.Decode(prompt.embeddings, caches));
+              : model_.decoder().ArgmaxLastLogits(
+                    model_.decoder().Forward(prompt.embeddings, caches));
       mx::async_eval({first_token});
       rows.push_back(
           {i,

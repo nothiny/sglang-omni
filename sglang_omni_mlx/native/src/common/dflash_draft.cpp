@@ -438,7 +438,7 @@ void DFlashDraft::DecodeGreedyBatch(
         target.EmbedTokens(
             mx::reshape(all_verify_ids, {1, all_verify_ids.shape(0)})),
         verify_counts, row_caches, aux_layers_, &aux_hidden_states);
-    const mx::array predictions = mx::argmax(target.Logits(hidden), -1);
+    const mx::array predictions = target.ArgmaxLogits(hidden);
     mx::eval({proposed_ids, predictions});
     std::vector<int> row_starts;
     std::vector<int> context_token_counts;
@@ -559,11 +559,9 @@ DraftStatistics DFlashDraft::Decode(
     const mx::array prompt_hidden = target.Forward(prompt, caches, aux_layers_,
                                                    &aux_hidden_states, &cancel);
     // The prediction after the prompt, then after each guess.
-    const mx::array predicted = mx::argmax(
-        target.Logits(mx::slice(
-            prompt_hidden, {0, prompt_count - 1, 0},
-            {1, prompt_count + prompt_guess_count, prompt_hidden.shape(2)})),
-        -1);
+    const mx::array predicted = target.ArgmaxLogits(mx::slice(
+        prompt_hidden, {0, prompt_count - 1, 0},
+        {1, prompt_count + prompt_guess_count, prompt_hidden.shape(2)}));
     mx::eval(predicted);
     const uint32_t *predicted_ids = predicted.data<uint32_t>();
     int accepted_count = 0;
@@ -646,7 +644,7 @@ DraftStatistics DFlashDraft::Decode(
     const mx::array hidden = target.Forward(
         target.EmbedTokens(mx::reshape(verify_ids, {1, verify_count})), caches,
         aux_layers_, &aux_hidden_states);
-    const mx::array predictions = mx::argmax(target.Logits(hidden), -1);
+    const mx::array predictions = target.ArgmaxLogits(hidden);
     mx::eval({proposed_ids, predictions});
     const VerifiedBlock block = AcceptVerified(
         proposed_ids.data<int32_t>(), predictions.data<uint32_t>(),
@@ -698,8 +696,8 @@ DraftStatistics DFlashDraft::Decode(
     const mx::array warm_hidden = target.Forward(
         target.EmbedTokens(mx::array(&warm_anchor_id, {1, 1}, mx::uint32)),
         caches, aux_layers_, &probe_hidden_states.emplace_back());
-    anchor_id = static_cast<int>(
-        mx::argmax(target.LastLogits(warm_hidden)).item<uint32_t>());
+    anchor_id =
+        static_cast<int>(target.ArgmaxLastLogits(warm_hidden).item<uint32_t>());
     finished = commit(anchor_id);
     ++committed_token_count;
     committed_ids.push_back(anchor_id);
@@ -714,7 +712,7 @@ DraftStatistics DFlashDraft::Decode(
     const mx::array probe_hidden = target.Forward(
         target.EmbedTokens(mx::array(&probe_anchor_id, {1, 1}, mx::uint32)),
         caches, aux_layers_, &probe_hidden_states.emplace_back());
-    mx::array next_token = mx::argmax(target.LastLogits(probe_hidden));
+    mx::array next_token = target.ArgmaxLastLogits(probe_hidden);
     mx::eval({next_token});
     int measured_token_count = 0;
     const auto probe_commit = [&](int token_id) {

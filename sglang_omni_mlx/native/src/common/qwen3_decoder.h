@@ -49,6 +49,10 @@ public:
   // Appends [batch, kv_heads, 1, head_dim] and returns everything filled.
   std::pair<mlx::core::array, mlx::core::array>
   Append(const mlx::core::array &keys, const mlx::core::array &values);
+  // Keeps the batch rows at indices, int32 [rows], in their order.
+  void KeepRows(const mlx::core::array &rows);
+  const mlx::core::array &keys() const { return keys_; }
+  const mlx::core::array &values() const { return values_; }
   int length() const { return end_; }
   int capacity() const { return keys_.shape(2); }
 
@@ -111,6 +115,8 @@ public:
   ArgmaxLastLogits(const mlx::core::array &hidden_states) const;
   // Logits of every position of the hidden states, [length, vocab].
   mlx::core::array Logits(const mlx::core::array &hidden_states) const;
+  // Greedy token ids (uint32 [rows]) for every row/position of hidden_states.
+  mlx::core::array ArgmaxLogits(const mlx::core::array &hidden_states) const;
   // Continues the queued next token; leaves its successor queued when commit
   // stops. Probes capture hidden states to resume the draft without prefill.
   void DecodePlain(
@@ -161,10 +167,15 @@ private:
                                          const mlx::core::array &attended,
                                          int layer,
                                          const std::string &prefix) const;
-  mlx::core::array BatchLayer(const mlx::core::array &x, int layer,
-                              BatchedKVCache &cache,
-                              const mlx::core::array &offsets,
-                              const mlx::core::array &mask) const;
+  mlx::core::array
+  BatchLayer(const mlx::core::array &x, int layer, BatchedKVCache &cache,
+             const mlx::core::array &offsets,
+             const std::optional<mlx::core::array> &mask) const;
+  mlx::core::array DecodeBatchHidden(const mlx::core::array &embeddings,
+                                     std::vector<BatchedKVCache> &caches,
+                                     const mlx::core::array &offsets,
+                                     const mlx::core::array &pads,
+                                     bool has_padding) const;
   // Rotates heads [batch, heads, length, head_dim] at the cache's next
   // positions.
   mlx::core::array Rotated(const mlx::core::array &heads,
