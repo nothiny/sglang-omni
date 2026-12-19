@@ -1280,6 +1280,209 @@ void TestQuantized8BitGateUpMma() {
               std::to_string(diff.item<float>()));
 }
 
+void TestDraft4BitAndBlockSizeOverride() {
+  constexpr int kLayers = 2;
+  constexpr int kHeads = 8;
+  constexpr int kKvHeads = 4;
+  constexpr int kHeadDim = 128;
+  constexpr int kHidden = kHeads * kHeadDim;
+  constexpr int kDraftVocab = 256;
+  constexpr int kVocab = 512;
+
+  // Verify --draft-block-size flag parsing and validation.
+  {
+    omni_common::DraftOptions flag_opts;
+    const auto flags = flag_opts.Flags();
+    Require(flags.count("--draft-block-size") == 1,
+            "missing --draft-block-size flag");
+    flags.at("--draft-block-size")("6");
+    Require(flag_opts.block_size == 6, "parsed --draft-block-size mismatch");
+    bool rejected = false;
+    try {
+      flags.at("--draft-block-size")("1");
+      flag_opts.directory = "/tmp/dummy";
+      flag_opts.Check();
+    } catch (const std::invalid_argument &) {
+      rejected = true;
+    }
+    Require(rejected, "--draft-block-size 1 must be rejected");
+  }
+
+  std::mt19937 rng(909);
+  omni_common::WeightMap target_weights;
+  target_weights.emplace(
+      "embed_tokens.weight",
+      mx::astype(RandomMatrix(rng, {kVocab, kHidden}, 0.25f), mx::bfloat16));
+  target_weights.emplace("norm.weight",
+                         mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  AddQuantized8BitLinear(target_weights, rng, "output_projection", kVocab,
+                         kHidden, 0.2f);
+  for (int layer = 0; layer < kLayers; ++layer) {
+    const std::string prefix = "layers." + std::to_string(layer);
+    target_weights.emplace(prefix + ".input_layernorm.weight",
+                           mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+    target_weights.emplace(prefix + ".post_attention_layernorm.weight",
+                           mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+    target_weights.emplace(
+        prefix + ".self_attn.q_norm.weight",
+        mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+    target_weights.emplace(
+        prefix + ".self_attn.k_norm.weight",
+        mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+    AddQuantized8BitLinear(target_weights, rng, prefix + ".self_attn.q_proj",
+                           kHeads * kHeadDim, kHidden, 0.05f);
+    AddQuantized8BitLinear(target_weights, rng, prefix + ".self_attn.k_proj",
+                           kKvHeads * kHeadDim, kHidden, 0.05f);
+    AddQuantized8BitLinear(target_weights, rng, prefix + ".self_attn.v_proj",
+                           kKvHeads * kHeadDim, kHidden, 0.05f);
+    AddQuantized8BitLinear(target_weights, rng, prefix + ".self_attn.o_proj",
+                           kHidden, kHeads * kHeadDim, 0.05f);
+    AddQuantized8BitLinear(target_weights, rng, prefix + ".mlp.gate_proj",
+                           kHidden, kHidden, 0.05f);
+    AddQuantized8BitLinear(target_weights, rng, prefix + ".mlp.up_proj",
+                           kHidden, kHidden, 0.05f);
+    AddQuantized8BitLinear(target_weights, rng, prefix + ".mlp.down_proj",
+                           kHidden, kHidden, 0.05f);
+  }
+  const nlohmann::json target_qjson = {
+      {"quantization", {{"group_size", 64}, {"bits", 8}}},
+  };
+  omni_common::Checkpoint target_ckpt(std::move(target_weights), target_qjson);
+  omni_common::Qwen3DecoderConfig cfg;
+  cfg.num_hidden_layers = kLayers;
+  cfg.num_attention_heads = kHeads;
+  cfg.num_key_value_heads = kKvHeads;
+  cfg.head_dim = kHeadDim;
+  cfg.rms_norm_eps = kRmsNormEps;
+  cfg.rope_theta = kRopeTheta;
+  cfg.has_query_key_norm = true;
+  cfg.traditional_rope = false;
+  cfg.hidden_size = kHidden;
+  cfg.vocab_size = kVocab;
+  omni_common::Qwen3Decoder target(target_ckpt, "", cfg);
+
+  TempDir draft_dir("draft4bit");
+  const nlohmann::json draft_cfg = {
+      {"block_size", 8},
+      {"mask_token_id", 1},
+      {"draft_vocab_size", kDraftVocab},
+      {"aux_hidden_state_layer_ids", {0, 1}},
+      {"sample_from_anchor", false},
+      {"sliding_window_non_causal", false},
+      {"transformer_layer_config",
+       {
+           {"num_hidden_layers", 1},
+           {"num_attention_heads", kHeads},
+           {"num_key_value_heads", kKvHeads},
+           {"head_dim", kHeadDim},
+           {"hidden_size", kHidden},
+           {"vocab_size", kVocab},
+           {"rms_norm_eps", kRmsNormEps},
+           {"rope_theta", kRopeTheta},
+       }},
+  };
+  {
+    std::ofstream out(draft_dir.path() / "config.json");
+    out << draft_cfg.dump(2);
+  }
+
+  std::unordered_map<std::string, mx::array> draft_weights;
+  draft_weights.emplace(
+      "fc.weight", mx::astype(RandomMatrix(rng, {kHidden, 2 * kHidden}, 0.1f),
+                              mx::bfloat16));
+  draft_weights.emplace("hidden_norm.weight",
+                        mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  draft_weights.emplace("norm.weight",
+                        mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  draft_weights.emplace(
+      "lm_head.weight",
+      mx::astype(RandomMatrix(rng, {kDraftVocab, kHidden}, 0.15f),
+                 mx::bfloat16));
+  std::vector<int32_t> d2t(kDraftVocab);
+  for (int i = 0; i < kDraftVocab; ++i) {
+    d2t[i] = i;
+  }
+  draft_weights.emplace("d2t", mx::array(d2t.data(), {kDraftVocab}, mx::int32));
+  const std::string dp = "layers.0";
+  draft_weights.emplace(dp + ".input_layernorm.weight",
+                        mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  draft_weights.emplace(dp + ".post_attention_layernorm.weight",
+                        mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  draft_weights.emplace(dp + ".self_attn.q_norm.weight",
+                        mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+  draft_weights.emplace(dp + ".self_attn.k_norm.weight",
+                        mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".self_attn.q_proj.weight",
+      mx::astype(RandomMatrix(rng, {kHeads * kHeadDim, kHidden}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".self_attn.k_proj.weight",
+      mx::astype(RandomMatrix(rng, {kKvHeads * kHeadDim, kHidden}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".self_attn.v_proj.weight",
+      mx::astype(RandomMatrix(rng, {kKvHeads * kHeadDim, kHidden}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".self_attn.o_proj.weight",
+      mx::astype(RandomMatrix(rng, {kHidden, kHeads * kHeadDim}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".mlp.gate_proj.weight",
+      mx::astype(RandomMatrix(rng, {kHidden, kHidden}, 0.05f), mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".mlp.up_proj.weight",
+      mx::astype(RandomMatrix(rng, {kHidden, kHidden}, 0.05f), mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".mlp.down_proj.weight",
+      mx::astype(RandomMatrix(rng, {kHidden, kHidden}, 0.05f), mx::bfloat16));
+  mx::save_safetensors((draft_dir.path() / "model.safetensors").string(),
+                       draft_weights);
+
+  omni_common::DraftOptions opts;
+  opts.directory = draft_dir.path();
+  opts.quantization_bits = 4;
+  opts.block_size = 6;
+  opts.policy = omni_common::DraftPolicy::kFixed;
+  omni_common::DFlashDraft draft(opts, target.config());
+
+  const std::vector<int> prompt_ids = {2, 11, 29, 43, 57, 71};
+  const mx::array prompt = PromptEmbeddings(target, prompt_ids);
+  std::vector<omni_common::KVCache> plain_caches = target.NewCaches();
+  mx::array logits = target.LastLogits(target.Forward(prompt, plain_caches));
+  std::vector<int> plain_tokens;
+  constexpr int kSteps = 10;
+  for (int step = 0; step < kSteps; ++step) {
+    const mx::array tok = mx::argmax(logits);
+    mx::eval(tok);
+    const int token_id = tok.item<int>();
+    plain_tokens.push_back(token_id);
+    logits = target.LastLogits(
+        target.Forward(PromptEmbeddings(target, {token_id}), plain_caches));
+  }
+
+  std::vector<int> spec_tokens;
+  const std::atomic<bool> cancel(false);
+  const omni_common::DraftStatistics stats = draft.Decode(
+      target, prompt, /*max_new_tokens=*/kSteps, /*prefill_step_tokens=*/0,
+      [&](int token_id) {
+        spec_tokens.push_back(token_id);
+        return static_cast<int>(spec_tokens.size()) >= kSteps;
+      },
+      cancel);
+  Require(spec_tokens.size() == plain_tokens.size(),
+          "4-bit draft token count mismatch");
+  Require(stats.verify_round_count > 0,
+          "4-bit draft should run at least one verify round");
+  Require(stats.proposed_token_count <= stats.verify_round_count * 5,
+          "block_size=6 override must propose at most 5 tokens per round");
+  for (size_t i = 0; i < plain_tokens.size(); ++i) {
+    Require(spec_tokens[i] == plain_tokens[i],
+            "4-bit draft bs=6 mismatch at step " + std::to_string(i));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1293,6 +1496,7 @@ int main() {
     TestBatchedRows();
     TestPlainDecodeGreedyBatchCompaction();
     TestQuantized8BitGateUpMma();
+    TestDraft4BitAndBlockSizeOverride();
   } catch (const std::exception &error) {
     std::cerr << "dflash_draft_test failed: " << error.what() << "\n";
     return 1;

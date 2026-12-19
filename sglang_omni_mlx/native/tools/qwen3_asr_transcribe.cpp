@@ -15,6 +15,7 @@
 #include "common/kv_cache.h"
 #include "common/tokenizer.h"
 #include "nlohmann/json.hpp"
+#include "qwen3_asr/qwen3_asr_ane_encoder.h"
 #include "qwen3_asr/qwen3_asr_model.h"
 #include "qwen3_asr/qwen3_asr_transcriber.h"
 
@@ -67,6 +68,8 @@ int main(int argc, char **argv) {
       encode_lines = value();
     } else if (argument == "--profile") {
       profile = true;
+    } else if (argument == "--ane-audio-encoder") {
+      qwen3_asr::SetAneAudioEncoderEnabled(true);
     } else if (argument == "--cache-limit-bytes") {
       mlx::core::set_cache_limit(std::stoull(value()));
     } else if (argument == "--dump-mel-filters") {

@@ -270,6 +270,203 @@ const mx::fast::CustomKernelFunction &DraftLmHeadArgmax8BitStage1Kernel() {
   return kernel;
 }
 
+// Fuses 4-bit (gs=64) Draft LM head MMA projection with per-row block argmax
+// for 2 <= M <= 16, eliding [M, draft_vocab] logits materialization.
+const mx::fast::CustomKernelFunction &DraftLmHeadArgmax4BitStage1Kernel() {
+  static const auto kernel = mx::fast::metal_kernel(
+      "omni_draft_lm_head_argmax_mma_4bit_s1", {"x", "w", "scales", "biases"},
+      {"block_vals", "block_idxs"},
+      R"(
+        constexpr int WK = 4;
+        constexpr int BK = 128;
+        constexpr int GS = 64;
+        constexpr short TN = BN / 8;
+
+        const int K = x_shape[x_ndim - 1];
+        int M = 1;
+        for (uint d = 0; d + 1 < x_ndim; ++d) {
+          M *= x_shape[d];
+        }
+        const int N = w_shape[0];
+        const int num_blocks = (N + BN - 1) / BN;
+
+        const uint sg_id = simdgroup_index_in_threadgroup;
+        const uint sg_lane = thread_index_in_simdgroup;
+        const short2 coord = omni_draft_mma_coord(sg_lane);
+        const short fn = coord.x;
+        const short fm = coord.y;
+
+        const int row_bytes = K / 2;
+        const int row_scales = K / GS;
+        const int blk = static_cast<int>(threadgroup_position_in_grid.x);
+        const int y_col = blk * BN;
+        if (y_col >= N) {
+          return;
+        }
+
+        const int valid_fm_row0 = metal::min(y_col + fm, N - 1);
+        const device uint8_t *wl = reinterpret_cast<const device uint8_t *>(w) +
+            valid_fm_row0 * static_cast<int64_t>(row_bytes) + 8 * fn;
+        const int64_t s_off =
+            valid_fm_row0 * static_cast<int64_t>(row_scales) + (16 * fn) / GS;
+        const device T *sl = scales + s_off;
+        const device T *bl = biases + s_off;
+        const device T *xl = x + fn * static_cast<int64_t>(K) + 16 * fm;
+
+        bool x_rows[TM][2];
+        float2 C[TN][TM];
+        #pragma clang loop unroll(full)
+        for (short mt = 0; mt < TM; ++mt) {
+          #pragma clang loop unroll(full)
+          for (short j = 0; j < 2; ++j) {
+            x_rows[mt][j] = (8 * mt + fn + j) < M;
+          }
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            C[t][mt] = float2(0.0f);
+          }
+        }
+
+        for (int k = sg_id * BK; k < K; k += WK * BK) {
+          metal::vec<T, 8> xs[TM][2][2];
+          #pragma clang loop unroll(full)
+          for (short mt = 0; mt < TM; ++mt) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+              const device T *xr =
+                  xl + (8 * mt + j) * static_cast<int64_t>(K) + k;
+              #pragma clang loop unroll(full)
+              for (short h = 0; h < 2; ++h) {
+                xs[mt][j][h] = x_rows[mt][j]
+                    ? *reinterpret_cast<const device metal::vec<T, 8> *>(
+                          xr + 8 * h)
+                    : metal::vec<T, 8>(T(0));
+              }
+            }
+          }
+
+          float2 b_all[4][4][TM];
+          #pragma clang loop unroll(full)
+          for (short g = 0; g < 4; ++g) {
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 4; ++i) {
+              const short f = 4 * g + i;
+              #pragma clang loop unroll(full)
+              for (short mt = 0; mt < TM; ++mt) {
+                b_all[g][i][mt] = float2(
+                    static_cast<float>(xs[mt][0][f / 8][f % 8]),
+                    static_cast<float>(xs[mt][1][f / 8][f % 8]));
+              }
+            }
+          }
+
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            const int col_t = y_col + 8 * t + fm;
+            const int row_delta = (col_t < N) ? (col_t - valid_fm_row0) : 0;
+            const uint4 wv = *reinterpret_cast<const device uint4 *>(
+                wl + row_delta * static_cast<int64_t>(row_bytes) + (k / 2));
+            const int64_t si =
+                row_delta * static_cast<int64_t>(row_scales) + (k / GS);
+            const float sc = static_cast<float>(sl[si]);
+            const float bs = static_cast<float>(bl[si]);
+            #pragma clang loop unroll(full)
+            for (short g = 0; g < 4; ++g) {
+              const uint lo = (g < 2) ? wv.x : wv.y;
+              const uint hi = (g < 2) ? wv.z : wv.w;
+              const uint q = ((g & 1) == 0) ? ((lo & 0xffffu) | (hi << 16))
+                                            : ((lo >> 16) | (hi & 0xffff0000u));
+              #pragma clang loop unroll(full)
+              for (short i = 0; i < 4; ++i) {
+                const uint p = (q >> (4 * i)) & 0x000f000fu;
+                const half2 v =
+                    as_type<half2>(p | 0x64006400u) - half2(1024.0h);
+                const float2 a_frag(fma(static_cast<float>(v.x), sc, bs),
+                                    fma(static_cast<float>(v.y), sc, bs));
+                #pragma clang loop unroll(full)
+                for (short mt = 0; mt < TM; ++mt) {
+                  omni_draft_mma_f32(C[t][mt], a_frag, b_all[g][i][mt],
+                                     C[t][mt]);
+                }
+              }
+            }
+          }
+        }
+
+        constexpr int kTileElems = TN * TM * 2;
+        threadgroup float Ps[(WK - 1) * kTileElems * 32];
+        if (sg_id > 0) {
+          threadgroup float *p = Ps + (sg_id - 1) * kTileElems * 32 + sg_lane;
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            #pragma clang loop unroll(full)
+            for (short mt = 0; mt < TM; ++mt) {
+              #pragma clang loop unroll(full)
+              for (short j = 0; j < 2; ++j) {
+                p[((t * TM + mt) * 2 + j) * 32] = C[t][mt][j];
+              }
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0) {
+          for (int s = 0; s < WK - 1; ++s) {
+            const threadgroup float *p = Ps + s * kTileElems * 32 + sg_lane;
+            #pragma clang loop unroll(full)
+            for (short t = 0; t < TN; ++t) {
+              #pragma clang loop unroll(full)
+              for (short mt = 0; mt < TM; ++mt) {
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 2; ++j) {
+                  C[t][mt][j] += p[((t * TM + mt) * 2 + j) * 32];
+                }
+              }
+            }
+          }
+
+          #pragma clang loop unroll(full)
+          for (short mt = 0; mt < TM; ++mt) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+              float best_v = -INFINITY;
+              uint best_i = 0xffffffffu;
+              #pragma clang loop unroll(full)
+              for (short t = 0; t < TN; ++t) {
+                const int col = y_col + 8 * t + fm;
+                if (col < N) {
+                  const float v =
+                      static_cast<float>(static_cast<T>(C[t][mt][j]));
+                  const uint idx = static_cast<uint>(col);
+                  if (v > best_v || (v == best_v && idx < best_i)) {
+                    best_v = v;
+                    best_i = idx;
+                  }
+                }
+              }
+              const ushort masks[3] = {2, 4, 16};
+              #pragma clang loop unroll(full)
+              for (short m_idx = 0; m_idx < 3; ++m_idx) {
+                const float ov = simd_shuffle_xor(best_v, masks[m_idx]);
+                const uint oi = simd_shuffle_xor(best_i, masks[m_idx]);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                  best_v = ov;
+                  best_i = oi;
+                }
+              }
+              const int row = 8 * mt + fn + j;
+              if (fm == 0 && row < M) {
+                const int out_offset = row * num_blocks + blk;
+                block_vals[out_offset] = best_v;
+                block_idxs[out_offset] = best_i;
+              }
+            }
+          }
+        }
+      )",
+      kDraftMmaHeader);
+  return kernel;
+}
+
 const mx::fast::CustomKernelFunction &DraftArgmaxD2tStage2Kernel() {
   static const auto kernel = mx::fast::metal_kernel(
       "omni_draft_argmax_d2t_s2", {"block_vals", "block_idxs", "d2t"},
@@ -504,6 +701,8 @@ DraftOptions::Flags() {
        [this](const std::string &value) {
          quantization_bits = std::stoi(value);
        }},
+      {"--draft-block-size",
+       [this](const std::string &value) { block_size = std::stoi(value); }},
       {"--draft-policy",
        [this](const std::string &value) { policy = ParseDraftPolicy(value); }},
   };
@@ -515,6 +714,10 @@ void DraftOptions::Check() const {
     throw std::invalid_argument("--draft-bits must be 4, 6 or 8");
   } else if (quantization_bits != 0 && directory.empty()) {
     throw std::invalid_argument("--draft-bits needs --draft-model-path");
+  } else if (block_size != 0 && (block_size < 2 || block_size > 16)) {
+    throw std::invalid_argument("--draft-block-size must be between 2 and 16");
+  } else if (block_size != 0 && directory.empty()) {
+    throw std::invalid_argument("--draft-block-size needs --draft-model-path");
   } else {
   }
 }
@@ -522,10 +725,11 @@ void DraftOptions::Check() const {
 DFlashDraft::DFlashDraft(const DraftOptions &options,
                          const Qwen3DecoderConfig &target)
     : DFlashDraft(CheckedDraft(options.directory, target),
-                  options.quantization_bits, options.policy) {}
+                  options.quantization_bits, options.block_size,
+                  options.policy) {}
 
 DFlashDraft::DFlashDraft(LoadedDraft draft, int quantization_bits,
-                         DraftPolicy policy)
+                         int block_size_override, DraftPolicy policy)
     : checkpoint_(omni_common::QuantizedCheckpoint(
           std::move(draft.weights), nlohmann::json::object(),
           kQuantizationGroupSize,
@@ -537,7 +741,9 @@ DFlashDraft::DFlashDraft(LoadedDraft draft, int quantization_bits,
                    draft.config.at("transformer_layer_config"))),
       aux_layers_(draft.config.at("aux_hidden_state_layer_ids")
                       .get<std::vector<int>>()),
-      block_size_(draft.config.at("block_size").get<int>()),
+      block_size_(block_size_override > 0
+                      ? block_size_override
+                      : draft.config.at("block_size").get<int>()),
       mask_token_id_(draft.config.at("mask_token_id").get<int>()),
       policy_(policy) {}
 
@@ -609,7 +815,7 @@ mx::array DFlashDraft::ProposeBlocks(
       (normed.dtype() == mx::bfloat16 || normed.dtype() == mx::float16) &&
       (normed.shape(-1) % 128) == 0 && checkpoint_.Has("lm_head.scales") &&
       checkpoint_.Has("lm_head.biases") && !checkpoint_.Has("lm_head.bias") &&
-      lm_quant.bits == 8 && lm_quant.group_size == 64 &&
+      (lm_quant.bits == 8 || lm_quant.bits == 4) && lm_quant.group_size == 64 &&
       lm_quant.mode == "affine" && d2t.ndim() == 1 &&
       (d2t.dtype() == mx::int32 || d2t.dtype() == mx::int64)) {
     constexpr int kBn = 32;
@@ -617,7 +823,10 @@ mx::array DFlashDraft::ProposeBlocks(
     const int vocab_size = lm_w.shape(0);
     const int num_blocks = (vocab_size + kBn - 1) / kBn;
     const int tm = proposal_rows > 8 ? 2 : 1;
-    const std::vector<mx::array> stage1 = DraftLmHeadArgmax8BitStage1Kernel()(
+    const auto &stage1_kernel = lm_quant.bits == 8
+                                    ? DraftLmHeadArgmax8BitStage1Kernel()
+                                    : DraftLmHeadArgmax4BitStage1Kernel();
+    const std::vector<mx::array> stage1 = stage1_kernel(
         {normed, lm_w, checkpoint_.Weight("lm_head.scales"),
          checkpoint_.Weight("lm_head.biases")},
         {{proposal_rows, num_blocks}, {proposal_rows, num_blocks}},

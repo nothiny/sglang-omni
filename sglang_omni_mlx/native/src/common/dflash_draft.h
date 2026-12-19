@@ -32,6 +32,9 @@ struct DraftOptions {
   // 0 keeps the weights as stored, otherwise the linear layers are quantized
   // on load.
   int quantization_bits = 0;
+  // 0 uses the draft checkpoint's block_size; > 0 overrides the proposal block
+  // length (target verification stays exact greedy either way).
+  int block_size = 0;
   // Adaptive backs off to plain decoding while the draft is slower.
   DraftPolicy policy = DraftPolicy::kFixed;
 
@@ -114,7 +117,8 @@ public:
   }
 
 private:
-  DFlashDraft(LoadedDraft draft, int quantization_bits, DraftPolicy policy);
+  DFlashDraft(LoadedDraft draft, int quantization_bits, int block_size_override,
+              DraftPolicy policy);
 
   // Appends the first token_count positions of the target hidden states
   // entering each aux layer, each [1, length, hidden], as context.

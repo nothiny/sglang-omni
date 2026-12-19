@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "qwen3_asr/qwen3_asr_model.h"
+
 #include "common/kv_cache.h"
+#include "qwen3_asr/qwen3_asr_ane_encoder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -441,14 +443,23 @@ const mx::fast::CustomKernelFunction &Fp16GemmBiasOptResKernel() {
             #pragma clang loop unroll(full)
             for (short n = 0; n < TN; ++n) {
               const int c = y_col + tn_off + n * (8 * WN) + sn;
-              const half2 bv = *reinterpret_cast<const device half2 *>(bias + c);
               const int idx = r * N + c;
-              float v0 = C[m][n].x + float(bv.x);
-              float v1 = C[m][n].y + float(bv.y);
+              float v0 = C[m][n].x;
+              float v1 = C[m][n].y;
+              if (HAS_BIAS) {
+                const half2 bv =
+                    *reinterpret_cast<const device half2 *>(bias + c);
+                v0 += float(bv.x);
+                v1 += float(bv.y);
+              }
               if (HAS_RES) {
                 const half2 rv = *reinterpret_cast<const device half2 *>(res + idx);
                 v0 += float(rv.x);
                 v1 += float(rv.y);
+              }
+              if (APPLY_GELU) {
+                v0 = omni_audio_gelu(v0);
+                v1 = omni_audio_gelu(v1);
               }
               *reinterpret_cast<device half2 *>(out + idx) =
                   half2(half(v0), half(v1));
@@ -462,20 +473,27 @@ const mx::fast::CustomKernelFunction &Fp16GemmBiasOptResKernel() {
 
 bool CanUseFp16SinglePassGemm(const mx::array &x,
                               const omni_common::Checkpoint &checkpoint,
-                              const std::string &prefix, int min_tokens) {
-  if (!UseAudioMetalKernels() || x.dtype() != mx::float16 || x.ndim() != 3 ||
-      x.shape(0) != 1 || x.shape(1) < min_tokens ||
-      (x.shape(2) % kAudioGemmTileK) != 0 ||
+                              const std::string &prefix, int min_tokens,
+                              bool splitk_only = true) {
+  const bool valid_shape =
+      (x.ndim() == 3 && x.shape(0) == 1) || (x.ndim() == 2);
+  if (!UseAudioMetalKernels() || x.dtype() != mx::float16 || !valid_shape ||
       checkpoint.Has(prefix + ".scales") || !checkpoint.Has(prefix + ".bias")) {
     return false;
   } else {
-    const mx::array &w = checkpoint.Weight(prefix + ".weight");
-    const mx::array &b = checkpoint.Weight(prefix + ".bias");
-    const int m_tiles_16 = (x.shape(1) + 15) / 16;
-    const int n_tiles_16 = (w.shape(0) + 15) / 16;
-    return w.dtype() == mx::float16 && b.dtype() == mx::float16 &&
-           (w.shape(0) % kAudioGemmTileN) == 0 &&
-           (m_tiles_16 * n_tiles_16) <= 1024;
+    const int tokens = x.ndim() == 3 ? x.shape(1) : x.shape(0);
+    const int in_cols = x.shape(-1);
+    if (tokens < min_tokens || (in_cols % kAudioGemmTileK) != 0) {
+      return false;
+    } else {
+      const mx::array &w = checkpoint.Weight(prefix + ".weight");
+      const mx::array &b = checkpoint.Weight(prefix + ".bias");
+      const int m_tiles_16 = (tokens + 15) / 16;
+      const int n_tiles_16 = (w.shape(0) + 15) / 16;
+      return w.dtype() == mx::float16 && b.dtype() == mx::float16 &&
+             (w.shape(0) % kAudioGemmTileN) == 0 &&
+             (!splitk_only || (m_tiles_16 * n_tiles_16) <= 1024);
+    }
   }
 }
 
@@ -589,6 +607,8 @@ Qwen3ASR::Qwen3ASR(const std::filesystem::path &model_directory)
     : Qwen3ASR(omni_common::ReadJson(model_directory / "config.json"),
                model_directory) {}
 
+Qwen3ASR::~Qwen3ASR() = default;
+
 Qwen3ASR::Qwen3ASR(const nlohmann::json &config,
                    const std::filesystem::path &model_directory)
     : checkpoint_(HalfPrecisionAudioTower(
@@ -612,6 +632,12 @@ Qwen3ASR::Qwen3ASR(const nlohmann::json &config,
                  mx::float16),
       0);
   mx::async_eval({layer_norm_params_, sinusoidal_positions_});
+
+  if (AneAudioEncoderEnabled()) {
+    ane_encoder_ =
+        AneAudioEncoder::Create(audio_, checkpoint_, sinusoidal_positions_);
+  } else {
+  }
 
   fused_audio_qkv_.reserve(audio_.encoder_layers);
   constexpr int kAudioFuseEvalChunk = 6;
@@ -772,7 +798,9 @@ mx::array Qwen3ASR::AudioEncoderLayer(
     projected_attn = Fp16GemmBiasOptResKernel()(
         {attended_flat, out_w, out_b, attended_flat},
         {{1, token_count, out_cols}}, {mx::float16}, {grid_x, grid_y, 1},
-        {32, 4, 1}, {{"HAS_RES", false}}, std::nullopt, false, {})[0];
+        {32, 4, 1},
+        {{"HAS_BIAS", true}, {"HAS_RES", false}, {"APPLY_GELU", false}},
+        std::nullopt, false, {})[0];
   } else {
     projected_attn = checkpoint_.Linear(attended_flat, out_proj_prefix);
   }
@@ -797,8 +825,25 @@ mx::array Qwen3ASR::AudioEncoderLayer(
                                       kLayerNormEps);
   }
 
-  const mx::array fc1_act =
-      omni_common::Gelu(checkpoint_.Linear(mlp_input, prefix + ".fc1"));
+  const std::string fc1_prefix = prefix + ".fc1";
+  mx::array fc1_act = mlp_input;
+  if (CanUseFp16SinglePassGemm(mlp_input, checkpoint_, fc1_prefix,
+                               kAudioOutProjSinglePassMinTokens,
+                               /*splitk_only=*/false)) {
+    const mx::array &fc1_w = checkpoint_.Weight(fc1_prefix + ".weight");
+    const mx::array &fc1_b = checkpoint_.Weight(fc1_prefix + ".bias");
+    const int out_cols = fc1_w.shape(0);
+    const int grid_x = (out_cols / kAudioGemmTileN) * 32;
+    const int grid_y =
+        ((token_count + kAudioGemmTileM - 1) / kAudioGemmTileM) * 4;
+    fc1_act = Fp16GemmBiasOptResKernel()(
+        {mlp_input, fc1_w, fc1_b, mlp_input}, {{1, token_count, out_cols}},
+        {mx::float16}, {grid_x, grid_y, 1}, {32, 4, 1},
+        {{"HAS_BIAS", true}, {"HAS_RES", false}, {"APPLY_GELU", true}},
+        std::nullopt, false, {})[0];
+  } else {
+    fc1_act = omni_common::Gelu(checkpoint_.Linear(mlp_input, fc1_prefix));
+  }
   const std::string fc2_prefix = prefix + ".fc2";
   if (CanUseFp16SinglePassGemm(fc1_act, checkpoint_, fc2_prefix,
                                kAudioFc2SinglePassMinTokens) &&
@@ -811,7 +856,8 @@ mx::array Qwen3ASR::AudioEncoderLayer(
         ((token_count + kAudioGemmTileM - 1) / kAudioGemmTileM) * 4;
     return Fp16GemmBiasOptResKernel()(
         {fc1_act, fc2_w, fc2_b, hidden}, {{1, token_count, out_cols}},
-        {mx::float16}, {grid_x, grid_y, 1}, {32, 4, 1}, {{"HAS_RES", true}},
+        {mx::float16}, {grid_x, grid_y, 1}, {32, 4, 1},
+        {{"HAS_BIAS", true}, {"HAS_RES", true}, {"APPLY_GELU", false}},
         std::nullopt, false, {})[0];
   } else {
     return mx::add(hidden, checkpoint_.Linear(fc1_act, fc2_prefix));
@@ -820,6 +866,15 @@ mx::array Qwen3ASR::AudioEncoderLayer(
 
 mx::array Qwen3ASR::EncodeAudio(const mx::array &mel, AudioLayout layout,
                                 bool has_earlier_chunks) const {
+  if (ane_encoder_ != nullptr) {
+    if (std::optional<mx::array> ane_encoded =
+            ane_encoder_->Encode(mel, layout, has_earlier_chunks);
+        ane_encoded.has_value()) {
+      return *ane_encoded;
+    } else {
+    }
+  } else {
+  }
   const int chunk_frame_count = audio_.n_window * 2;
   const int frame_count = mel.shape(-1);
   const int mel_bins = mel.shape(0);
@@ -873,10 +928,34 @@ mx::array Qwen3ASR::EncodeAudio(const mx::array &mel, AudioLayout layout,
     } else {
     }
   }
-  mx::array x = checkpoint_.Linear(conv_blocks.size() == 1
-                                       ? conv_blocks[0]
-                                       : mx::concatenate(conv_blocks, 0),
-                                   "audio_tower.conv_out");
+  const mx::array conv_in = conv_blocks.size() == 1
+                                ? conv_blocks[0]
+                                : mx::concatenate(conv_blocks, 0);
+  mx::array x = conv_in;
+  if (UseAudioMetalKernels() && conv_in.dtype() == mx::float16 &&
+      conv_in.ndim() == 3 && !checkpoint_.Has("audio_tower.conv_out.scales") &&
+      !checkpoint_.Has("audio_tower.conv_out.bias") &&
+      (conv_in.shape(2) % kAudioGemmTileK) == 0) {
+    const mx::array &co_w = checkpoint_.Weight("audio_tower.conv_out.weight");
+    const int total_rows = conv_in.shape(0) * conv_in.shape(1);
+    const int out_cols = co_w.shape(0);
+    if (co_w.dtype() == mx::float16 && total_rows >= 32 &&
+        (out_cols % kAudioGemmTileN) == 0) {
+      const int grid_x = (out_cols / kAudioGemmTileN) * 32;
+      const int grid_y =
+          ((total_rows + kAudioGemmTileM - 1) / kAudioGemmTileM) * 4;
+      x = Fp16GemmBiasOptResKernel()(
+          {conv_in, co_w, conv_in, conv_in},
+          {{conv_in.shape(0), conv_in.shape(1), out_cols}}, {mx::float16},
+          {grid_x, grid_y, 1}, {32, 4, 1},
+          {{"HAS_BIAS", false}, {"HAS_RES", false}, {"APPLY_GELU", false}},
+          std::nullopt, false, {})[0];
+    } else {
+      x = checkpoint_.Linear(conv_in, "audio_tower.conv_out");
+    }
+  } else {
+    x = checkpoint_.Linear(conv_in, "audio_tower.conv_out");
+  }
   const int conv_frames = x.shape(1);
   const mx::array pos_emb =
       conv_frames <= sinusoidal_positions_.shape(1)
@@ -941,9 +1020,42 @@ mx::array Qwen3ASR::EncodeAudio(const mx::array &mel, AudioLayout layout,
   hidden_states =
       checkpoint_.LayerNorm(mx::reshape(encoded, {token_count, width}),
                             "audio_tower.ln_post", kLayerNormEps);
-  return checkpoint_.Linear(
-      omni_common::Gelu(checkpoint_.Linear(hidden_states, "audio_tower.proj1")),
-      "audio_tower.proj2");
+  mx::array proj1_act = hidden_states;
+  if (CanUseFp16SinglePassGemm(hidden_states, checkpoint_, "audio_tower.proj1",
+                               kAudioOutProjSinglePassMinTokens,
+                               /*splitk_only=*/false)) {
+    const mx::array &p1_w = checkpoint_.Weight("audio_tower.proj1.weight");
+    const mx::array &p1_b = checkpoint_.Weight("audio_tower.proj1.bias");
+    const int out_cols = p1_w.shape(0);
+    const int grid_x = (out_cols / kAudioGemmTileN) * 32;
+    const int grid_y =
+        ((token_count + kAudioGemmTileM - 1) / kAudioGemmTileM) * 4;
+    proj1_act = Fp16GemmBiasOptResKernel()(
+        {hidden_states, p1_w, p1_b, hidden_states}, {{token_count, out_cols}},
+        {mx::float16}, {grid_x, grid_y, 1}, {32, 4, 1},
+        {{"HAS_BIAS", true}, {"HAS_RES", false}, {"APPLY_GELU", true}},
+        std::nullopt, false, {})[0];
+  } else {
+    proj1_act = omni_common::Gelu(
+        checkpoint_.Linear(hidden_states, "audio_tower.proj1"));
+  }
+  if (CanUseFp16SinglePassGemm(proj1_act, checkpoint_, "audio_tower.proj2",
+                               kAudioOutProjSinglePassMinTokens,
+                               /*splitk_only=*/false)) {
+    const mx::array &p2_w = checkpoint_.Weight("audio_tower.proj2.weight");
+    const mx::array &p2_b = checkpoint_.Weight("audio_tower.proj2.bias");
+    const int out_cols = p2_w.shape(0);
+    const int grid_x = (out_cols / kAudioGemmTileN) * 32;
+    const int grid_y =
+        ((token_count + kAudioGemmTileM - 1) / kAudioGemmTileM) * 4;
+    return Fp16GemmBiasOptResKernel()(
+        {proj1_act, p2_w, p2_b, proj1_act}, {{token_count, out_cols}},
+        {mx::float16}, {grid_x, grid_y, 1}, {32, 4, 1},
+        {{"HAS_BIAS", true}, {"HAS_RES", false}, {"APPLY_GELU", false}},
+        std::nullopt, false, {})[0];
+  } else {
+    return checkpoint_.Linear(proj1_act, "audio_tower.proj2");
+  }
 }
 
 mx::array Qwen3ASR::EmbedTokens(const mx::array &ids) const {

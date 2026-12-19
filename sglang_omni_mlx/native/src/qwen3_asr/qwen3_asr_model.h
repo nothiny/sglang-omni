@@ -3,6 +3,7 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,8 @@
 #include "qwen3_asr/qwen3_audio.h"
 
 namespace qwen3_asr {
+
+class AneAudioEncoder;
 
 struct AudioEncoderConfig {
   int num_mel_bins = 0;
@@ -28,6 +31,7 @@ public:
   // Builds the model from an MLX checkpoint directory; layers stored with
   // .scales are quantized as the checkpoint was.
   explicit Qwen3ASR(const std::filesystem::path &model_directory);
+  ~Qwen3ASR();
 
   // [mel_bins, frames] to [audio_tokens, output_dim]. When earlier chunks come
   // before mel, its last chunk is padded to a whole one, as it would be were
@@ -66,6 +70,7 @@ private:
   std::vector<FusedAudioQkv> fused_audio_qkv_;
   mlx::core::array layer_norm_params_;
   mlx::core::array sinusoidal_positions_;
+  std::unique_ptr<AneAudioEncoder> ane_encoder_;
 };
 
 } // namespace qwen3_asr

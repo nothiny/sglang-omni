@@ -28,6 +28,9 @@ public:
   std::vector<mlx::core::array> Arrays() const;
   // The filled keys and values, [1, kv_heads, offset, head_dim].
   std::pair<mlx::core::array, mlx::core::array> Filled() const;
+  // Underlying contiguous capacity buffers [B, kv_heads, capacity, head_dim].
+  const std::optional<mlx::core::array> &raw_keys() const { return keys_; }
+  const std::optional<mlx::core::array> &raw_values() const { return values_; }
 
 private:
   std::optional<mlx::core::array> keys_;

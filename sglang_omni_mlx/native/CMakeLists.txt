@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Native MLX runtime for Voxt (Qwen3-ASR, Silero VAD): one binary, no Python.
 cmake_minimum_required(VERSION 3.24)
-project(sglang_omni_mlx_native LANGUAGES C CXX)
+project(sglang_omni_mlx_native LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Note (XXXXRT666): the version of the MLX commit scripts/build_runtime.sh pins;
@@ -105,10 +107,14 @@ set_source_files_properties(src/common/fastconformer.cpp
 
 add_library(qwen3_asr STATIC
   src/qwen3_asr/qwen3_audio.cpp
+  src/qwen3_asr/qwen3_asr_ane_encoder.mm
   src/qwen3_asr/qwen3_asr_model.cpp
   src/qwen3_asr/qwen3_asr_transcriber.cpp
   src/qwen3_asr/realtime.cpp)
-target_link_libraries(qwen3_asr PUBLIC common)
+set_source_files_properties(src/qwen3_asr/qwen3_asr_ane_encoder.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_link_libraries(qwen3_asr PUBLIC common
+  PRIVATE "-framework CoreML" "-framework Foundation")
 target_compile_options(qwen3_asr PRIVATE -Wall -Wextra)
 
 add_library(silero_vad STATIC src/silero_vad/silero_vad.cpp src/silero_vad/speech_segments.cpp)
