@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -24,5 +25,13 @@ std::vector<std::pair<size_t, size_t>>
 BoundedEnergyCutChunks(const std::vector<float> &samples,
                        size_t max_chunk_samples, size_t search_samples,
                        size_t window_samples, size_t min_tail_samples);
+
+// Compresses long dead-silence pauses in 16 kHz mono audio using an adaptive
+// speech-relative energy threshold with hangover collars (220 ms leading,
+// 240 ms trailing) and 5 ms crossfades at splice boundaries. Returns
+// std::nullopt when the clip is short, low-SNR, silence-only, or saves less
+// than 0.5 s / 5% so callers avoid unnecessary copies.
+std::optional<std::vector<float>>
+TrimLongSilencePauses(const std::vector<float> &samples);
 
 } // namespace omni_common

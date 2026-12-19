@@ -206,7 +206,8 @@ private:
   // Prefills every request; one that fails is reported finished with its
   // error and gets no row.
   std::vector<BatchRow> PrefillRows(const std::vector<BatchRequest> &requests,
-                                    const BatchFinished &on_finished) const;
+                                    const BatchFinished &on_finished,
+                                    bool allow_vad_trim = true) const;
   // Decodes the rows together until each has finished or been cancelled,
   // reporting each as it does.
   void DecodeRows(const std::vector<BatchRequest> &requests,

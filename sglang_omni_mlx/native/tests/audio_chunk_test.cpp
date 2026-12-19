@@ -239,6 +239,95 @@ void TestComputeLogMelCpuParity() {
   }
 }
 
+void TestTrimLongSilencePauses() {
+  constexpr size_t sample_rate = 16000;
+  // Short clip (< 1 s), pure silence, and flat constant-energy noise must
+  // return std::nullopt without copying or trimming.
+  Require(!omni_common::TrimLongSilencePauses(std::vector<float>(8000, 0.1f))
+               .has_value(),
+          "clips shorter than 1 s must not be trimmed");
+  Require(!omni_common::TrimLongSilencePauses(
+               std::vector<float>(4 * sample_rate, 0.0f))
+               .has_value(),
+          "pure silence must not be trimmed");
+  Require(!omni_common::TrimLongSilencePauses(
+               std::vector<float>(4 * sample_rate, 0.05f))
+               .has_value(),
+          "flat constant-amplitude audio (low SNR) must not be trimmed");
+
+  // Two speech segments separated by a 2 s dead pause, with 1 s leading and
+  // trailing silence: dead pauses must compress while preserving active speech.
+  std::vector<float> two_segment(6 * sample_rate, 0.0f);
+  for (size_t i = 0; i < sample_rate; ++i) {
+    const float phase = 2.0f * 3.14159265f * 440.0f * static_cast<float>(i) /
+                        static_cast<float>(sample_rate);
+    const float sample = 0.20f * std::sin(phase);
+    two_segment[sample_rate + i] = sample;
+    two_segment[4 * sample_rate + i] = sample;
+  }
+  const std::optional<std::vector<float>> trimmed =
+      omni_common::TrimLongSilencePauses(two_segment);
+  Require(trimmed.has_value(),
+          "long dead pauses between speech segments must be trimmed");
+  // Expected kept length: 2 s speech + collars + retained edges/pause (~3.38
+  // s), well below the 6 s input and well above the 2 s raw speech.
+  Require(trimmed->size() < 4 * sample_rate &&
+              trimmed->size() > 5 * sample_rate / 2,
+          "trimmed length out of expected bounds: " +
+              std::to_string(trimmed->size()));
+  float trimmed_energy = 0.0f;
+  float original_energy = 0.0f;
+  for (const float value : *trimmed) {
+    trimmed_energy += value * value;
+  }
+  for (const float value : two_segment) {
+    original_energy += value * value;
+  }
+  Require(std::fabs(trimmed_energy - original_energy) < 1e-3f * original_energy,
+          "pause trimming must preserve active speech energy");
+
+  // Quiet speaker regression guard: a clip with p90 ~= 0.02 and a quiet word
+  // at RMS ~= 0.003 followed by a >2.5 s dead pause must keep the quiet word
+  // intact (a fixed 0.008 threshold would drop it) while trimming the pause.
+  std::vector<float> quiet_speaker(8 * sample_rate, 0.0f);
+  for (size_t i = 0; i < sample_rate; ++i) {
+    const float phase = 2.0f * 3.14159265f * 300.0f * static_cast<float>(i) /
+                        static_cast<float>(sample_rate);
+    quiet_speaker[sample_rate + i] = 0.028f * std::sin(phase);
+    quiet_speaker[6 * sample_rate + i] = 0.028f * std::sin(phase);
+  }
+  // Place a quiet 0.5 s word (RMS ~= 0.003) starting 0.4 s after segment 1,
+  // outside the trailing hangover collar so only the speech-relative threshold
+  // keeps it.
+  const size_t quiet_word_start = 2 * sample_rate + 4 * sample_rate / 10;
+  const size_t quiet_word_length = sample_rate / 2;
+  float quiet_word_energy = 0.0f;
+  for (size_t i = 0; i < quiet_word_length; ++i) {
+    const float phase = 2.0f * 3.14159265f * 600.0f * static_cast<float>(i) /
+                        static_cast<float>(sample_rate);
+    const float sample = 0.0042f * std::sin(phase);
+    quiet_speaker[quiet_word_start + i] = sample;
+    quiet_word_energy += sample * sample;
+  }
+  const std::optional<std::vector<float>> quiet_trimmed =
+      omni_common::TrimLongSilencePauses(quiet_speaker);
+  Require(quiet_trimmed.has_value(),
+          "quiet-speaker dead pauses must still be trimmed");
+  Require(quiet_trimmed->size() < 6 * sample_rate,
+          "quiet-speaker trimming must shorten long dead pauses");
+  float quiet_original_energy = 0.0f;
+  float quiet_trimmed_energy = 0.0f;
+  for (const float value : quiet_speaker) {
+    quiet_original_energy += value * value;
+  }
+  for (const float value : *quiet_trimmed) {
+    quiet_trimmed_energy += value * value;
+  }
+  Require(std::fabs(quiet_trimmed_energy - quiet_original_energy) <
+              0.1f * quiet_word_energy,
+          "speech-relative VAD must not drop quiet speech words");
+}
+
 } // namespace
 
 int main() {
@@ -251,6 +340,7 @@ int main() {
     TestMinimumTail();
     TestInvalidCounts();
     TestComputeLogMelCpuParity();
+    TestTrimLongSilencePauses();
     std::cout << "audio chunk tests passed\n";
     return 0;
   } catch (const std::exception &error) {

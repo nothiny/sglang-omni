@@ -80,7 +80,8 @@ void RequireClose(const mx::array &actual, const mx::array &expected,
     throw std::runtime_error(std::string(label) + ": shape mismatch");
   } else {
   }
-  const mx::array diff = mx::max(mx::abs(mx::subtract(actual, expected)));
+  const mx::array diff = mx::max(mx::abs(mx::subtract(
+      mx::astype(actual, mx::float32), mx::astype(expected, mx::float32))));
   mx::eval(diff);
   const float max_diff = diff.item<float>();
   if (!(max_diff <= atol)) {
@@ -1569,10 +1570,10 @@ void TestLastLayerTailAndLargeBatch4BitKernels() {
                  mx::slice(full_hidden, {0, 23, 0}, {1, 24, kHidden}), 5e-2f,
                  "tail1 hidden");
     RequireClose(tail1_aux[0], full_aux[0], 1e-4f, "tail1 aux");
-    RequireClose(tail1_caches[1].Arrays()[0], full_caches[1].Arrays()[0], 5e-2f,
-                 "tail1 last-layer K cache");
-    RequireClose(tail1_caches[1].Arrays()[1], full_caches[1].Arrays()[1], 5e-2f,
-                 "tail1 last-layer V cache");
+    const auto [tail1_k, tail1_v] = tail1_caches[1].Filled();
+    const auto [full_k, full_v] = full_caches[1].Filled();
+    RequireClose(tail1_k, full_k, 5e-2f, "tail1 last-layer K cache");
+    RequireClose(tail1_v, full_v, 5e-2f, "tail1 last-layer V cache");
   }
   {
     std::vector<omni_common::KVCache> tail2_caches = target.NewCaches();

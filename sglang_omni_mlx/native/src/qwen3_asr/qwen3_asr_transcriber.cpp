@@ -63,6 +63,16 @@ int ParallelSplitSeconds(bool uses_draft) {
   }
 }
 
+bool VadPauseTrimEnabled() {
+  const char *env = std::getenv("SGLANG_OMNI_VAD_TRIM");
+  if (env == nullptr || env[0] == '\0') {
+    return true;
+  } else {
+    const std::string value = omni_common::AsciiLowercase(env);
+    return value != "0" && value != "false" && value != "off";
+  }
+}
+
 const std::map<std::string, std::string> &LanguageCodeToName() {
   static const std::map<std::string, std::string> table = {
       {"ar", "Arabic"},     {"yue", "Cantonese"}, {"zh", "Chinese"},
@@ -124,6 +134,17 @@ void TrimTo(RefreshReuse &reuse, int length) {
 }
 
 } // namespace
+
+struct Qwen3ASRTranscriber::BatchRow {
+  size_t request_index;
+  int max_new_tokens;
+  omni_common::PrefilledSequence sequence;
+  // The draft's context over the prompt; empty without the draft.
+  std::vector<KVCache> draft_caches;
+  std::vector<int> output_ids;
+  // Set once the row is done.
+  BatchOutcome outcome;
+};
 
 std::optional<std::string> NormalizeLanguage(const std::string &language) {
   const std::string stripped = Strip(language);
@@ -548,21 +569,30 @@ bool Qwen3ASRTranscriber::ExtendFinalPrefill(
 TranscriptionResult Qwen3ASRTranscriber::Transcribe(
     const std::vector<float> &samples, const TranscriptionOptions &options,
     const std::atomic<bool> &cancel, RefreshReuse *reuse) const {
+  std::optional<std::vector<float>> trimmed_samples;
+  if (VadPauseTrimEnabled() && reuse == nullptr &&
+      options.prefix_token_ids.empty() && options.guessed_token_ids.empty()) {
+    trimmed_samples = omni_common::TrimLongSilencePauses(samples);
+  } else {
+  }
+  const std::vector<float> &active_samples =
+      trimmed_samples.has_value() ? *trimmed_samples : samples;
   const int parallel_split_sec = ParallelSplitSeconds(draft_.has_value());
   const size_t parallel_split_samples =
       parallel_split_sec > 0
           ? static_cast<size_t>(parallel_split_sec) * omni_common::kSampleRate
           : 0;
-  if (parallel_split_samples > 0 && samples.size() > parallel_split_samples &&
-      reuse == nullptr && options.prefix_token_ids.empty() &&
-      options.guessed_token_ids.empty() && options.repetition_penalty == 1.0f &&
+  if (parallel_split_samples > 0 &&
+      active_samples.size() > parallel_split_samples && reuse == nullptr &&
+      options.prefix_token_ids.empty() && options.guessed_token_ids.empty() &&
+      options.repetition_penalty == 1.0f &&
       options.max_new_tokens.value_or(0) == 0) {
     std::vector<std::pair<size_t, size_t>> active_chunks;
     for (const auto &[start_sample, end_sample] :
          omni_common::BoundedEnergyCutChunks(
-             samples, parallel_split_samples, kChunkSearchSamples,
+             active_samples, parallel_split_samples, kChunkSearchSamples,
              kChunkEnergyWindowSamples, kMinTailSamples)) {
-      if (!omni_common::PeakIsSilent(samples.data() + start_sample,
+      if (!omni_common::PeakIsSilent(active_samples.data() + start_sample,
                                      end_sample - start_sample, kSilentPeak)) {
         active_chunks.emplace_back(start_sample, end_sample);
       } else {
@@ -575,12 +605,12 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
       return empty;
     } else if (active_chunks.size() == 1) {
       const auto [start_sample, end_sample] = active_chunks[0];
-      if (start_sample == 0 && end_sample == samples.size()) {
-        return TranscribeChunk(samples, options, cancel, nullptr);
+      if (start_sample == 0 && end_sample == active_samples.size()) {
+        return TranscribeChunk(active_samples, options, cancel, nullptr);
       } else {
-        return TranscribeChunk(
-            {samples.begin() + start_sample, samples.begin() + end_sample},
-            options, cancel, nullptr);
+        return TranscribeChunk({active_samples.begin() + start_sample,
+                                active_samples.begin() + end_sample},
+                               options, cancel, nullptr);
       }
     } else {
       TranscriptionResult merged;
@@ -597,8 +627,8 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
         segments.reserve(wave_count);
         for (size_t idx = wave; idx < wave_end; ++idx) {
           const auto [start_sample, end_sample] = active_chunks[idx];
-          segments.emplace_back(samples.begin() + start_sample,
-                                samples.begin() + end_sample);
+          segments.emplace_back(active_samples.begin() + start_sample,
+                                active_samples.begin() + end_sample);
         }
         std::vector<BatchRequest> requests;
         requests.reserve(wave_count);
@@ -608,7 +638,7 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
         std::vector<std::optional<TranscriptionResult>> wave_results(
             wave_count);
         std::exception_ptr first_error;
-        TranscribeBatch(requests, [&](size_t idx, BatchOutcome outcome) {
+        const auto on_wave_finished = [&](size_t idx, BatchOutcome outcome) {
           if (outcome.error) {
             if (!first_error) {
               first_error = outcome.error;
@@ -617,7 +647,13 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
           } else {
             wave_results[idx] = std::move(outcome.result);
           }
-        });
+        };
+        std::vector<BatchRow> wave_rows =
+            PrefillRows(requests, on_wave_finished, /*allow_vad_trim=*/false);
+        if (!wave_rows.empty()) {
+          DecodeRows(requests, wave_rows, on_wave_finished);
+        } else {
+        }
         if (first_error) {
           std::rethrow_exception(first_error);
         } else {
@@ -642,9 +678,9 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
     }
   } else {
   }
-  if (samples.size() <= kMaxChunkSamples || reuse != nullptr ||
+  if (active_samples.size() <= kMaxChunkSamples || reuse != nullptr ||
       !options.prefix_token_ids.empty()) {
-    return TranscribeChunk(samples, options, cancel, reuse);
+    return TranscribeChunk(active_samples, options, cancel, reuse);
   } else {
   }
   TranscriptionResult merged;
@@ -657,9 +693,9 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
   std::vector<std::pair<size_t, size_t>> active_chunks;
   for (const auto &[start_sample, end_sample] :
        omni_common::BoundedEnergyCutChunks(
-           samples, kMaxChunkSamples, kChunkSearchSamples,
+           active_samples, kMaxChunkSamples, kChunkSearchSamples,
            kChunkEnergyWindowSamples, kMinTailSamples)) {
-    if (!omni_common::PeakIsSilent(samples.data() + start_sample,
+    if (!omni_common::PeakIsSilent(active_samples.data() + start_sample,
                                    end_sample - start_sample, kSilentPeak)) {
       active_chunks.emplace_back(start_sample, end_sample);
     } else {
@@ -694,14 +730,16 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
       const auto [next_start, next_end] = active_chunks[idx + 1];
       next_mel_future = std::async(std::launch::async, [&, next_start, next_end,
                                                         final_frame]() {
-        return omni_common::ComputeLogMelCpu(
-            samples.data() + next_start, next_end - next_start, final_frame);
+        return omni_common::ComputeLogMelCpu(active_samples.data() + next_start,
+                                             next_end - next_start,
+                                             final_frame);
       });
     } else {
     }
     const auto [start_sample, end_sample] = active_chunks[idx];
     const TranscriptionResult chunk = TranscribeChunk(
-        {samples.begin() + start_sample, samples.begin() + end_sample},
+        {active_samples.begin() + start_sample,
+         active_samples.begin() + end_sample},
         chunk_options, cancel, nullptr,
         precomputed_mel.has_value() ? &(*precomputed_mel) : nullptr);
     texts.push_back(chunk.text);
@@ -1006,17 +1044,6 @@ TranscriptionResult Qwen3ASRTranscriber::FinishedResult(
   return result;
 }
 
-struct Qwen3ASRTranscriber::BatchRow {
-  size_t request_index;
-  int max_new_tokens;
-  omni_common::PrefilledSequence sequence;
-  // The draft's context over the prompt; empty without the draft.
-  std::vector<KVCache> draft_caches;
-  std::vector<int> output_ids;
-  // Set once the row is done.
-  BatchOutcome outcome;
-};
-
 void Qwen3ASRTranscriber::TranscribeBatch(
     const std::vector<BatchRequest> &requests,
     const BatchFinished &on_finished) const {
@@ -1032,14 +1059,35 @@ void Qwen3ASRTranscriber::TranscribeBatch(
 // its error and joins no batch.
 std::vector<Qwen3ASRTranscriber::BatchRow>
 Qwen3ASRTranscriber::PrefillRows(const std::vector<BatchRequest> &requests,
-                                 const BatchFinished &on_finished) const {
+                                 const BatchFinished &on_finished,
+                                 bool allow_vad_trim) const {
+  // Declared before next_ane_future so trimmed buffers outlive any background
+  // ANE task on early exit or exception.
+  std::vector<std::optional<std::vector<float>>> trimmed_storage(
+      requests.size());
+  std::vector<const std::vector<float> *> effective_samples(requests.size());
+  const bool trim_pauses = allow_vad_trim && VadPauseTrimEnabled();
+  for (size_t i = 0; i < requests.size(); ++i) {
+    const TranscriptionOptions &opts = *requests[i].options;
+    if (trim_pauses && !requests[i].cancel->load() &&
+        opts.prefix_token_ids.empty() && opts.guessed_token_ids.empty()) {
+      trimmed_storage[i] =
+          omni_common::TrimLongSilencePauses(*requests[i].samples);
+    } else {
+    }
+    effective_samples[i] = trimmed_storage[i].has_value()
+                               ? &(*trimmed_storage[i])
+                               : requests[i].samples;
+  }
+
   struct PreparedAneAudio {
     int mel_frame_count = 0;
     std::optional<AneEncodedBuffer> encoded;
   };
   const auto launch_ane_audio =
       [&](size_t index) -> std::future<PreparedAneAudio> {
-    return std::async(std::launch::async, [this, &requests, index]() {
+    return std::async(std::launch::async, [this, &requests, &effective_samples,
+                                           index]() {
       PreparedAneAudio out;
       if (requests[index].cancel->load()) {
         return out;
@@ -1050,7 +1098,7 @@ Qwen3ASRTranscriber::PrefillRows(const std::vector<BatchRequest> &requests,
           opts.layout == AudioLayout::kReference
               ? omni_common::FinalStftFrame::kDropped
               : omni_common::FinalStftFrame::kKept;
-      const std::vector<float> &samples = *requests[index].samples;
+      const std::vector<float> &samples = *effective_samples[index];
       const omni_common::LogMelBuffer mel_cpu = omni_common::ComputeLogMelCpu(
           samples.data(), samples.size(), final_frame);
       out.mel_frame_count = mel_cpu.frame_count;
@@ -1080,8 +1128,9 @@ Qwen3ASRTranscriber::PrefillRows(const std::vector<BatchRequest> &requests,
       } else {
       }
       const TranscriptionOptions &opts = *requests[i].options;
-      const std::vector<float> &samples = *requests[i].samples;
-      const int max_new_tokens = MaxNewTokens(samples.size(), opts);
+      const std::vector<float> &samples = *effective_samples[i];
+      const int max_new_tokens =
+          MaxNewTokens(requests[i].samples->size(), opts);
       std::vector<KVCache> caches = model_.NewCaches();
       std::vector<KVCache> draft_caches =
           draft_.has_value() ? draft_->NewCaches() : std::vector<KVCache>();
