@@ -84,12 +84,17 @@ public:
   // Runs every layer over the embeddings, appending to the caches; returns
   // the last layer's hidden states. The hidden states entering each layer in
   // capture_layers are appended to captured, in that order. A long input
-  // stops with GenerationCancelled between layers once cancel is set.
+  // stops with GenerationCancelled between layers once cancel is set. When
+  // output_tail_tokens > 0 and less than the sequence length, the final layer
+  // updates the KV cache for every position but only computes attention output
+  // and MLP for the last output_tail_tokens positions; < 0 updates the final
+  // layer's KV cache only without computing output hidden states.
   mlx::core::array Forward(const mlx::core::array &embeddings,
                            std::vector<omni_common::KVCache> &caches,
                            const std::vector<int> &capture_layers = {},
                            std::vector<mlx::core::array> *captured = nullptr,
-                           const std::atomic<bool> *cancel = nullptr) const;
+                           const std::atomic<bool> *cancel = nullptr,
+                           int output_tail_tokens = 0) const;
   // Forward for several sequences at once: embeddings [1, total, hidden] hold
   // each row's row_lengths tokens in turn, and each row attends over its own
   // caches at its own positions. The projections take every row's tokens in
@@ -155,6 +160,9 @@ private:
   mlx::core::array Layer(
       const mlx::core::array &x, int layer, const std::vector<int> &row_lengths,
       const std::vector<std::vector<omni_common::KVCache> *> &row_caches) const;
+  mlx::core::array LastLayerTailOnly(const mlx::core::array &x, int layer,
+                                     omni_common::KVCache &cache,
+                                     int output_tail_tokens) const;
   // Queries of the normed input, [batch, heads, length, head_dim], before
   // rotation.
   mlx::core::array Queries(const mlx::core::array &normed, int layer,

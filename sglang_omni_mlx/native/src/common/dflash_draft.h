@@ -107,10 +107,20 @@ public:
   // Extends caches the caller keeps, the target's and the draft's over the
   // same positions, by embeddings [1, length, hidden] without decoding;
   // returns the target's last hidden states.
+  mlx::core::array Prefill(const Qwen3Decoder &target,
+                           const mlx::core::array &embeddings,
+                           std::vector<omni_common::KVCache> &caches,
+                           std::vector<omni_common::KVCache> &draft_caches,
+                           bool need_output = true) const;
+  // Prefills embeddings with one speculative guess token appended, commits the
+  // guess in caches/draft_caches when greedy target verification agrees, and
+  // returns the next greedy anchor token id (scalar uint32).
   mlx::core::array
-  Prefill(const Qwen3Decoder &target, const mlx::core::array &embeddings,
-          std::vector<omni_common::KVCache> &caches,
-          std::vector<omni_common::KVCache> &draft_caches) const;
+  PrefillAndVerifyGuess(const Qwen3Decoder &target,
+                        const mlx::core::array &embeddings, int guess_token_id,
+                        std::vector<omni_common::KVCache> &caches,
+                        std::vector<omni_common::KVCache> &draft_caches,
+                        bool &accepted_guess) const;
   // Empty caches for the draft's context.
   std::vector<omni_common::KVCache> NewCaches() const {
     return decoder_.NewCaches();

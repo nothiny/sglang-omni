@@ -1064,7 +1064,8 @@ mx::array Qwen3ASR::EmbedTokens(const mx::array &ids) const {
 
 mx::array Qwen3ASR::Decode(const mx::array &embeddings,
                            std::vector<KVCache> &caches) const {
-  return decoder_.LastLogits(decoder_.Forward(embeddings, caches));
+  return decoder_.LastLogits(decoder_.Forward(
+      embeddings, caches, {}, nullptr, nullptr, /*output_tail_tokens=*/1));
 }
 
 std::vector<KVCache> Qwen3ASR::NewCaches() const {
@@ -1075,6 +1076,18 @@ int Qwen3ASR::WindowFrameCount() const {
   const int chunk_frame_count = audio_.n_window * 2;
   return std::max(1, audio_.n_window_infer / chunk_frame_count) *
          chunk_frame_count;
+}
+
+std::optional<AneEncodedBuffer> Qwen3ASR::EncodeAudioAneBuffer(
+    const float *mel_data, int mel_bins, int frame_count, int frame_stride,
+    int start_frame, AudioLayout layout, bool has_earlier_chunks) const {
+  if (ane_encoder_ == nullptr) {
+    return std::nullopt;
+  } else {
+    return ane_encoder_->EncodeFloat32Buffer(mel_data, mel_bins, frame_count,
+                                             frame_stride, start_frame, layout,
+                                             has_earlier_chunks);
+  }
 }
 
 } // namespace qwen3_asr

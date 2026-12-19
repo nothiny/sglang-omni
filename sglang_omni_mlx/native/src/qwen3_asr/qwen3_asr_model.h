@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -11,11 +12,10 @@
 #include "common/layers.h"
 #include "common/qwen3_decoder.h"
 #include "mlx/mlx.h"
+#include "qwen3_asr/qwen3_asr_ane_encoder.h"
 #include "qwen3_asr/qwen3_audio.h"
 
 namespace qwen3_asr {
-
-class AneAudioEncoder;
 
 struct AudioEncoderConfig {
   int num_mel_bins = 0;
@@ -48,6 +48,11 @@ public:
   // of it encodes to the rows its windows get in the whole mel, but for the
   // rounding of matrices with other row counts.
   int WindowFrameCount() const;
+  bool UsesAneAudioEncoder() const { return ane_encoder_ != nullptr; }
+  std::optional<AneEncodedBuffer>
+  EncodeAudioAneBuffer(const float *mel_data, int mel_bins, int frame_count,
+                       int frame_stride, int start_frame, AudioLayout layout,
+                       bool has_earlier_chunks = false) const;
   const omni_common::Qwen3Decoder &decoder() const { return decoder_; }
 
 private:

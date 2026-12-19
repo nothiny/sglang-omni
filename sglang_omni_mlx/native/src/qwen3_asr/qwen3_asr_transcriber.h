@@ -169,6 +169,10 @@ private:
                      const TranscriptionOptions &options) const;
   Prompt BuildPromptFromMel(const mlx::core::array &mel, size_t sample_count,
                             const TranscriptionOptions &options) const;
+  Prompt
+  BuildPromptFromAudioFeatures(const mlx::core::array &audio_features,
+                               int mel_frame_count, size_t sample_count,
+                               const TranscriptionOptions &options) const;
   struct RefreshPrompt {
     // The prompt after the positions held has keys and values for.
     mlx::core::array embeddings;
@@ -221,6 +225,7 @@ private:
   int audio_pad_id_;
   int end_of_text_id_;
   int im_end_id_;
+  int language_token_id_;
   std::vector<int> asr_text_ids_;
   std::optional<omni_common::DFlashDraft> draft_;
 };

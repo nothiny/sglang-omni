@@ -2,6 +2,7 @@
 // CoreML Apple Neural Engine backend for Qwen3-ASR's FP16 audio encoder.
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -13,6 +14,12 @@
 namespace qwen3_asr {
 
 struct AudioEncoderConfig;
+
+struct AneEncodedBuffer {
+  std::vector<uint16_t> float16_data;
+  int token_count = 0;
+  int output_dim = 0;
+};
 
 class AneAudioEncoder {
 public:
@@ -32,9 +39,20 @@ public:
                                          AudioLayout layout,
                                          bool has_earlier_chunks) const;
 
+  // Pure CPU + ANE entry point (no MLX calls) safe to run on a worker thread
+  // concurrently with Metal GPU decoder prefill.
+  std::optional<AneEncodedBuffer>
+  EncodeFloat32Buffer(const float *mel_data, int mel_bins, int frame_count,
+                      int frame_stride, int start_frame, AudioLayout layout,
+                      bool has_earlier_chunks) const;
+
 private:
   struct Impl;
   explicit AneAudioEncoder(std::unique_ptr<Impl> impl);
+  std::optional<AneEncodedBuffer>
+  EncodeInternal(const uint16_t *mel_f16, const float *mel_f32, int frame_count,
+                 int frame_stride, int start_frame, AudioLayout layout,
+                 bool has_earlier_chunks) const;
   std::unique_ptr<Impl> impl_;
 };
 

@@ -1483,6 +1483,341 @@ void TestDraft4BitAndBlockSizeOverride() {
   }
 }
 
+void TestLastLayerTailAndLargeBatch4BitKernels() {
+  constexpr int kLayers = 2;
+  constexpr int kHeads = 2;
+  constexpr int kKvHeads = 2;
+  constexpr int kHeadDim = 128;
+  constexpr int kHidden = kHeads * kHeadDim;
+  constexpr int kIntermediate = 256;
+  constexpr int kVocab = 256;
+  constexpr int kDraftVocab = 128;
+
+  std::mt19937 rng(2026);
+  omni_common::WeightMap target_weights;
+  target_weights.emplace(
+      "embed_tokens.weight",
+      mx::astype(RandomMatrix(rng, {kVocab, kHidden}, 0.35f), mx::bfloat16));
+  target_weights.emplace("norm.weight",
+                         mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  AddQuantized4BitLinear(target_weights, rng, "output_projection", kVocab,
+                         kHidden, 0.25f);
+  for (int layer = 0; layer < kLayers; ++layer) {
+    const std::string prefix = "layers." + std::to_string(layer);
+    target_weights.emplace(prefix + ".input_layernorm.weight",
+                           mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+    target_weights.emplace(prefix + ".post_attention_layernorm.weight",
+                           mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+    target_weights.emplace(
+        prefix + ".self_attn.q_norm.weight",
+        mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+    target_weights.emplace(
+        prefix + ".self_attn.k_norm.weight",
+        mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+    AddQuantized4BitLinear(target_weights, rng, prefix + ".self_attn.q_proj",
+                           kHeads * kHeadDim, kHidden, 0.08f);
+    AddQuantized4BitLinear(target_weights, rng, prefix + ".self_attn.k_proj",
+                           kKvHeads * kHeadDim, kHidden, 0.08f);
+    AddQuantized4BitLinear(target_weights, rng, prefix + ".self_attn.v_proj",
+                           kKvHeads * kHeadDim, kHidden, 0.08f);
+    AddQuantized4BitLinear(target_weights, rng, prefix + ".self_attn.o_proj",
+                           kHidden, kHeads * kHeadDim, 0.08f);
+    AddQuantized4BitLinear(target_weights, rng, prefix + ".mlp.gate_proj",
+                           kIntermediate, kHidden, 0.08f);
+    AddQuantized4BitLinear(target_weights, rng, prefix + ".mlp.up_proj",
+                           kIntermediate, kHidden, 0.08f);
+    AddQuantized4BitLinear(target_weights, rng, prefix + ".mlp.down_proj",
+                           kHidden, kIntermediate, 0.08f);
+  }
+  const nlohmann::json target_qjson = {
+      {"quantization", {{"group_size", 64}, {"bits", 4}}},
+  };
+  omni_common::Checkpoint target_ckpt(std::move(target_weights), target_qjson);
+  omni_common::Qwen3DecoderConfig cfg;
+  cfg.num_hidden_layers = kLayers;
+  cfg.num_attention_heads = kHeads;
+  cfg.num_key_value_heads = kKvHeads;
+  cfg.head_dim = kHeadDim;
+  cfg.rms_norm_eps = kRmsNormEps;
+  cfg.rope_theta = kRopeTheta;
+  cfg.has_query_key_norm = true;
+  cfg.traditional_rope = false;
+  cfg.hidden_size = kHidden;
+  cfg.vocab_size = kVocab;
+  omni_common::Qwen3Decoder target(target_ckpt, "", cfg);
+
+  // 1. Verify LastLayerTailOnly for output_tail_tokens = 1, 2, and -1.
+  std::vector<int> prompt_ids(24);
+  for (int i = 0; i < 24; ++i) {
+    prompt_ids[static_cast<size_t>(i)] = (i * 11 + 5) % kVocab;
+  }
+  const mx::array prompt = PromptEmbeddings(target, prompt_ids);
+  std::vector<omni_common::KVCache> full_caches = target.NewCaches();
+  std::vector<mx::array> full_aux;
+  const mx::array full_hidden =
+      target.Forward(prompt, full_caches, {0}, &full_aux);
+  mx::eval(full_hidden);
+
+  {
+    std::vector<omni_common::KVCache> tail1_caches = target.NewCaches();
+    std::vector<mx::array> tail1_aux;
+    const mx::array tail1_hidden =
+        target.Forward(prompt, tail1_caches, {0}, &tail1_aux, nullptr,
+                       /*output_tail_tokens=*/1);
+    Require(tail1_hidden.shape(1) == 1, "tail1 output length mismatch");
+    RequireClose(tail1_hidden,
+                 mx::slice(full_hidden, {0, 23, 0}, {1, 24, kHidden}), 5e-2f,
+                 "tail1 hidden");
+    RequireClose(tail1_aux[0], full_aux[0], 1e-4f, "tail1 aux");
+    RequireClose(tail1_caches[1].Arrays()[0], full_caches[1].Arrays()[0], 5e-2f,
+                 "tail1 last-layer K cache");
+    RequireClose(tail1_caches[1].Arrays()[1], full_caches[1].Arrays()[1], 5e-2f,
+                 "tail1 last-layer V cache");
+  }
+  {
+    std::vector<omni_common::KVCache> tail2_caches = target.NewCaches();
+    const mx::array tail2_hidden = target.Forward(
+        prompt, tail2_caches, {}, nullptr, nullptr, /*output_tail_tokens=*/2);
+    Require(tail2_hidden.shape(1) == 2, "tail2 output length mismatch");
+    RequireClose(tail2_hidden,
+                 mx::slice(full_hidden, {0, 22, 0}, {1, 24, kHidden}), 5e-2f,
+                 "tail2 hidden");
+  }
+  {
+    std::vector<omni_common::KVCache> split_caches = target.NewCaches();
+    mx::eval(target.Forward(mx::slice(prompt, {0, 0, 0}, {1, 16, kHidden}),
+                            split_caches, {}, nullptr, nullptr,
+                            /*output_tail_tokens=*/-1));
+    const mx::array tail_after_skip = target.Forward(
+        mx::slice(prompt, {0, 16, 0}, {1, 24, kHidden}), split_caches, {},
+        nullptr, nullptr, /*output_tail_tokens=*/1);
+    RequireClose(tail_after_skip,
+                 mx::slice(full_hidden, {0, 23, 0}, {1, 24, kHidden}), 6e-2f,
+                 "skip-chunk + tail1 hidden");
+  }
+
+  // 2. Verify M = 24 LmHeadArgmaxQmm4Stage1Kernel matches reference Logits.
+  {
+    const mx::array ref_ids = mx::argmax(target.Logits(full_hidden), -1);
+    const mx::array got_ids = target.ArgmaxLogits(full_hidden);
+    mx::eval({ref_ids, got_ids});
+    for (int i = 0; i < 24; ++i) {
+      Require(ref_ids.data<uint32_t>()[i] == got_ids.data<uint32_t>()[i],
+              "4-bit ArgmaxLogits M=24 mismatch at row " + std::to_string(i));
+    }
+  }
+
+  // 3. Verify multi-row ForwardRows (M = 24, 3 rows of 8) matches serial.
+  {
+    const std::vector<std::vector<int>> prefixes = {
+        {1, 2, 3, 4}, {5, 6, 7, 8, 9}, {10, 11, 12}};
+    const std::vector<std::vector<int>> blocks = {
+        {20, 21, 22, 23, 24, 25, 26, 27},
+        {30, 31, 32, 33, 34, 35, 36, 37},
+        {40, 41, 42, 43, 44, 45, 46, 47},
+    };
+    std::vector<std::vector<omni_common::KVCache>> serial_caches;
+    std::vector<std::vector<omni_common::KVCache>> batch_caches;
+    std::vector<mx::array> serial_outs;
+    std::vector<mx::array> block_embs;
+    for (size_t r = 0; r < 3; ++r) {
+      auto sc = target.NewCaches();
+      auto bc = target.NewCaches();
+      const mx::array pe = PromptEmbeddings(target, prefixes[r]);
+      mx::eval(target.Forward(pe, sc));
+      mx::eval(target.Forward(pe, bc));
+      const mx::array be = PromptEmbeddings(target, blocks[r]);
+      serial_outs.push_back(target.Forward(be, sc));
+      block_embs.push_back(be);
+      serial_caches.push_back(std::move(sc));
+      batch_caches.push_back(std::move(bc));
+    }
+    std::vector<std::vector<omni_common::KVCache> *> ptrs = {
+        &batch_caches[0], &batch_caches[1], &batch_caches[2]};
+    const mx::array batch_out =
+        target.ForwardRows(mx::concatenate(block_embs, 1), {8, 8, 8}, ptrs);
+    const mx::array serial_cat = mx::concatenate(serial_outs, 1);
+    RequireClose(batch_out, serial_cat, 0.12f,
+                 "multi-row ForwardRows M=24 vs serial");
+  }
+
+  // 4. Verify PrefillAndVerifyGuess (hit + miss) and B=3 DFlash
+  // DecodeGreedyBatch
+  //    (proposal_rows = 21 -> DraftLmHeadArgmaxQmm4Stage1Kernel, verify_rows =
+  //    24).
+  TempDir draft_dir("draft4bit_large_batch");
+  const nlohmann::json draft_cfg = {
+      {"block_size", 8},
+      {"mask_token_id", 1},
+      {"draft_vocab_size", kDraftVocab},
+      {"aux_hidden_state_layer_ids", {0, 1}},
+      {"sample_from_anchor", false},
+      {"sliding_window_non_causal", false},
+      {"transformer_layer_config",
+       {
+           {"num_hidden_layers", 1},
+           {"num_attention_heads", kHeads},
+           {"num_key_value_heads", kKvHeads},
+           {"head_dim", kHeadDim},
+           {"hidden_size", kHidden},
+           {"vocab_size", kVocab},
+           {"rms_norm_eps", kRmsNormEps},
+           {"rope_theta", kRopeTheta},
+       }},
+  };
+  {
+    std::ofstream out(draft_dir.path() / "config.json");
+    out << draft_cfg.dump(2);
+  }
+  std::unordered_map<std::string, mx::array> draft_weights;
+  draft_weights.emplace(
+      "fc.weight", mx::astype(RandomMatrix(rng, {kHidden, 2 * kHidden}, 0.1f),
+                              mx::bfloat16));
+  draft_weights.emplace("hidden_norm.weight",
+                        mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  draft_weights.emplace("norm.weight",
+                        mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  draft_weights.emplace(
+      "lm_head.weight",
+      mx::astype(RandomMatrix(rng, {kDraftVocab, kHidden}, 0.2f),
+                 mx::bfloat16));
+  std::vector<int32_t> d2t(kDraftVocab);
+  for (int i = 0; i < kDraftVocab; ++i) {
+    d2t[static_cast<size_t>(i)] = i;
+  }
+  draft_weights.emplace("d2t", mx::array(d2t.data(), {kDraftVocab}, mx::int32));
+  const std::string dp = "layers.0";
+  draft_weights.emplace(dp + ".input_layernorm.weight",
+                        mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  draft_weights.emplace(dp + ".post_attention_layernorm.weight",
+                        mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  draft_weights.emplace(dp + ".self_attn.q_norm.weight",
+                        mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+  draft_weights.emplace(dp + ".self_attn.k_norm.weight",
+                        mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".self_attn.q_proj.weight",
+      mx::astype(RandomMatrix(rng, {kHeads * kHeadDim, kHidden}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".self_attn.k_proj.weight",
+      mx::astype(RandomMatrix(rng, {kKvHeads * kHeadDim, kHidden}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".self_attn.v_proj.weight",
+      mx::astype(RandomMatrix(rng, {kKvHeads * kHeadDim, kHidden}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".self_attn.o_proj.weight",
+      mx::astype(RandomMatrix(rng, {kHidden, kHeads * kHeadDim}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".mlp.gate_proj.weight",
+      mx::astype(RandomMatrix(rng, {kIntermediate, kHidden}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".mlp.up_proj.weight",
+      mx::astype(RandomMatrix(rng, {kIntermediate, kHidden}, 0.05f),
+                 mx::bfloat16));
+  draft_weights.emplace(
+      dp + ".mlp.down_proj.weight",
+      mx::astype(RandomMatrix(rng, {kHidden, kIntermediate}, 0.05f),
+                 mx::bfloat16));
+  mx::save_safetensors((draft_dir.path() / "model.safetensors").string(),
+                       draft_weights);
+
+  omni_common::DraftOptions opts;
+  opts.directory = draft_dir.path();
+  opts.quantization_bits = 4;
+  opts.policy = omni_common::DraftPolicy::kFixed;
+  omni_common::DFlashDraft draft(opts, target.config());
+
+  // 4a. PrefillAndVerifyGuess hit + miss parity vs serial Decode.
+  {
+    const std::vector<int> p_ids = {3, 19, 41, 67, 89};
+    const mx::array p_emb = PromptEmbeddings(target, p_ids);
+    std::vector<int> expected;
+    const std::atomic<bool> cancel(false);
+    draft.Decode(
+        target, p_emb, /*max_new_tokens=*/2, /*prefill_step_tokens=*/0,
+        [&](int tok) {
+          expected.push_back(tok);
+          return expected.size() >= 2;
+        },
+        cancel);
+
+    auto hit_caches = target.NewCaches();
+    auto hit_draft_caches = draft.NewCaches();
+    bool accepted = false;
+    const mx::array hit_next = draft.PrefillAndVerifyGuess(
+        target, p_emb, expected[0], hit_caches, hit_draft_caches, accepted);
+    mx::eval(hit_next);
+    Require(accepted, "PrefillAndVerifyGuess must accept true greedy token");
+    Require(static_cast<int>(hit_next.item<uint32_t>()) == expected[1],
+            "PrefillAndVerifyGuess hit next token mismatch");
+    Require(hit_caches[0].offset() == static_cast<int>(p_ids.size()) + 1 &&
+                hit_draft_caches[0].offset() ==
+                    static_cast<int>(p_ids.size()) + 1,
+            "PrefillAndVerifyGuess hit cache alignment mismatch");
+
+    auto miss_caches = target.NewCaches();
+    auto miss_draft_caches = draft.NewCaches();
+    const int wrong_guess = (expected[0] + 1) % kVocab;
+    bool miss_accepted = true;
+    const mx::array miss_next =
+        draft.PrefillAndVerifyGuess(target, p_emb, wrong_guess, miss_caches,
+                                    miss_draft_caches, miss_accepted);
+    mx::eval(miss_next);
+    Require(!miss_accepted, "PrefillAndVerifyGuess must reject wrong token");
+    Require(static_cast<int>(miss_next.item<uint32_t>()) == expected[0],
+            "PrefillAndVerifyGuess miss fallback token mismatch");
+    Require(miss_caches[0].offset() == static_cast<int>(p_ids.size()) &&
+                miss_draft_caches[0].offset() == static_cast<int>(p_ids.size()),
+            "PrefillAndVerifyGuess miss cache alignment mismatch");
+  }
+
+  // 4b. B=3 DecodeGreedyBatch (proposal_rows=21, verify_rows=24) completes
+  //     cleanly and produces non-empty exact-length outputs.
+  {
+    const std::vector<std::vector<int>> batch_prompts = {
+        {2, 13, 27, 45, 61},
+        {7, 19, 31, 53, 71, 83},
+        {11, 23, 37, 59},
+    };
+    constexpr int kSteps = 10;
+    std::vector<omni_common::DraftSequence> seqs;
+    for (const auto &bp : batch_prompts) {
+      auto caches = target.NewCaches();
+      auto dcaches = draft.NewCaches();
+      const mx::array pe = PromptEmbeddings(target, bp);
+      const mx::array first =
+          target.ArgmaxLastLogits(draft.Prefill(target, pe, caches, dcaches));
+      mx::eval(first);
+      seqs.push_back({{std::move(caches), static_cast<int>(bp.size()), first},
+                      std::move(dcaches),
+                      kSteps});
+    }
+    std::vector<std::vector<int>> batch_out(3);
+    int finished_count = 0;
+    draft.DecodeGreedyBatch(
+        target, seqs,
+        [&](size_t idx, int tok) {
+          batch_out[idx].push_back(tok);
+          return static_cast<int>(batch_out[idx].size()) >= kSteps;
+        },
+        [&](size_t, const omni_common::DraftStatistics &stats) {
+          Require(stats.verify_round_count > 0,
+                  "B=3 batch draft should run at least one verify round");
+          ++finished_count;
+        });
+    Require(finished_count == 3, "B=3 batch draft must finish all 3 sequences");
+    for (size_t i = 0; i < 3; ++i) {
+      Require(static_cast<int>(batch_out[i].size()) == kSteps,
+              "B=3 batch draft sequence length mismatch");
+    }
+  }
+}
+
 } // namespace
 
 int main() {
@@ -1497,6 +1832,7 @@ int main() {
     TestPlainDecodeGreedyBatchCompaction();
     TestQuantized8BitGateUpMma();
     TestDraft4BitAndBlockSizeOverride();
+    TestLastLayerTailAndLargeBatch4BitKernels();
   } catch (const std::exception &error) {
     std::cerr << "dflash_draft_test failed: " << error.what() << "\n";
     return 1;

@@ -1123,16 +1123,12 @@ AneAudioEncoder::Create(const AudioEncoderConfig &audio_config,
   }
 }
 
-std::optional<mx::array>
-AneAudioEncoder::Encode(const mx::array &mel, AudioLayout layout,
-                        bool has_earlier_chunks) const {
-  if (!impl_ || impl_->single_window_model == nil || mel.ndim() != 2 ||
-      mel.shape(0) != kRequiredMelBins) {
-    return std::nullopt;
-  } else {
-  }
-  const int frame_count = mel.shape(1);
-  if (frame_count <= 0) {
+std::optional<AneEncodedBuffer>
+AneAudioEncoder::EncodeInternal(const uint16_t *mel_f16, const float *mel_f32,
+                                int frame_count, int frame_stride,
+                                int start_frame_offset, AudioLayout layout,
+                                bool has_earlier_chunks) const {
+  if (!impl_ || impl_->single_window_model == nil || frame_count <= 0) {
     return std::nullopt;
   } else if (frame_count < kChunkFrameCount && !has_earlier_chunks) {
     // Sub-second single-chunk clips pad only to frame_count on GPU rather than
@@ -1142,11 +1138,6 @@ AneAudioEncoder::Encode(const mx::array &mel, AudioLayout layout,
   }
 
   @autoreleasepool {
-    mx::array half_mel = mx::contiguous(mx::astype(mel, mx::float16));
-    mx::eval(half_mel);
-    const auto *mel_ptr =
-        reinterpret_cast<const uint16_t *>(half_mel.data<void>());
-
     const int chunk_count =
         (frame_count + kChunkFrameCount - 1) / kChunkFrameCount;
     const int window_count =
@@ -1207,14 +1198,26 @@ AneAudioEncoder::Encode(const mx::array &mel, AudioLayout layout,
             break;
           } else {
           }
-          const int start_frame = chunk_index * kChunkFrameCount;
+          const int start_frame =
+              start_frame_offset + chunk_index * kChunkFrameCount;
           const int copy_frames = chunk_lengths[chunk_index];
           const int dst_chunk = local_window * kChunksPerWindow + local_chunk;
           for (int mel_bin = 0; mel_bin < kRequiredMelBins; ++mel_bin) {
-            std::memcpy(mel_dst + (dst_chunk * kRequiredMelBins + mel_bin) *
-                                      kChunkFrameCount,
-                        mel_ptr + mel_bin * frame_count + start_frame,
-                        static_cast<size_t>(copy_frames) * sizeof(uint16_t));
+            uint16_t *dst_row =
+                mel_dst +
+                (dst_chunk * kRequiredMelBins + mel_bin) * kChunkFrameCount;
+            if (mel_f16 != nullptr) {
+              std::memcpy(dst_row,
+                          mel_f16 + mel_bin * frame_stride + start_frame,
+                          static_cast<size_t>(copy_frames) * sizeof(uint16_t));
+            } else {
+              const float *src_row =
+                  mel_f32 + mel_bin * frame_stride + start_frame;
+              auto *dst_half = reinterpret_cast<__fp16 *>(dst_row);
+              for (int frame_idx = 0; frame_idx < copy_frames; ++frame_idx) {
+                dst_half[frame_idx] = static_cast<__fp16>(src_row[frame_idx]);
+              }
+            }
           }
           valid_tokens += chunk_credited_tokens[chunk_index];
         }
@@ -1245,8 +1248,10 @@ AneAudioEncoder::Encode(const mx::array &mel, AudioLayout layout,
     };
 
     const int output_dim = impl_->output_dim;
-    std::vector<uint16_t> output_buffer(static_cast<size_t>(total_tokens) *
-                                        output_dim);
+    AneEncodedBuffer result;
+    result.token_count = total_tokens;
+    result.output_dim = output_dim;
+    result.float16_data.resize(static_cast<size_t>(total_tokens) * output_dim);
     int output_row_cursor = 0;
     const auto copy_window_outputs = [&](MLMultiArray *output_array,
                                          const std::vector<int> &valid_tokens) {
@@ -1259,14 +1264,14 @@ AneAudioEncoder::Encode(const mx::array &mel, AudioLayout layout,
         const int keep_rows = valid_tokens[local_window];
         const uint16_t *window_src = src + local_window * window_stride;
         if (token_stride == output_dim) {
-          std::memcpy(output_buffer.data() +
+          std::memcpy(result.float16_data.data() +
                           static_cast<size_t>(output_row_cursor) * output_dim,
                       window_src,
                       static_cast<size_t>(keep_rows) * output_dim *
                           sizeof(uint16_t));
         } else {
           for (int row = 0; row < keep_rows; ++row) {
-            std::memcpy(output_buffer.data() +
+            std::memcpy(result.float16_data.data() +
                             static_cast<size_t>(output_row_cursor + row) *
                                 output_dim,
                         window_src + row * token_stride,
@@ -1374,9 +1379,49 @@ AneAudioEncoder::Encode(const mx::array &mel, AudioLayout layout,
     } else {
     }
 
+    return result;
+  }
+}
+
+std::optional<AneEncodedBuffer> AneAudioEncoder::EncodeFloat32Buffer(
+    const float *mel_data, int mel_bins, int frame_count, int frame_stride,
+    int start_frame, AudioLayout layout, bool has_earlier_chunks) const {
+  if (mel_data == nullptr || mel_bins != kRequiredMelBins || frame_count <= 0 ||
+      start_frame < 0 || start_frame + frame_count > frame_stride) {
+    return std::nullopt;
+  } else {
+    return EncodeInternal(nullptr, mel_data, frame_count, frame_stride,
+                          start_frame, layout, has_earlier_chunks);
+  }
+}
+
+std::optional<mx::array>
+AneAudioEncoder::Encode(const mx::array &mel, AudioLayout layout,
+                        bool has_earlier_chunks) const {
+  if (!impl_ || impl_->single_window_model == nil || mel.ndim() != 2 ||
+      mel.shape(0) != kRequiredMelBins) {
+    return std::nullopt;
+  } else {
+  }
+  const int frame_count = mel.shape(1);
+  if (frame_count <= 0 ||
+      (frame_count < kChunkFrameCount && !has_earlier_chunks)) {
+    return std::nullopt;
+  } else {
+  }
+  mx::array half_mel = mx::contiguous(mx::astype(mel, mx::float16));
+  mx::eval(half_mel);
+  const auto *mel_ptr =
+      reinterpret_cast<const uint16_t *>(half_mel.data<void>());
+  const std::optional<AneEncodedBuffer> encoded =
+      EncodeInternal(mel_ptr, nullptr, frame_count, frame_count, 0, layout,
+                     has_earlier_chunks);
+  if (!encoded.has_value()) {
+    return std::nullopt;
+  } else {
     return mx::array(
-        reinterpret_cast<const mx::float16_t *>(output_buffer.data()),
-        {total_tokens, output_dim}, mx::float16);
+        reinterpret_cast<const mx::float16_t *>(encoded->float16_data.data()),
+        {encoded->token_count, encoded->output_dim}, mx::float16);
   }
 }
 
