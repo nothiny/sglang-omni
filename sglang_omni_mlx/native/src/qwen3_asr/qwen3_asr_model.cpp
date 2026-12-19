@@ -58,7 +58,281 @@ inline void omni_audio_mma_f16_f32(
   metal::simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
   d = reinterpret_cast<thread float2 &>(D_mat.thread_elements());
 }
+
+inline float omni_audio_erf(float a) {
+  float t = metal::abs(a);
+  float s = a * a;
+  float r;
+  if (t > 0.927734375f) {
+    r = metal::fma(-1.72853470e-5f, t, 3.83197126e-4f);
+    float u = metal::fma(-3.88396438e-3f, t, 2.42546219e-2f);
+    r = metal::fma(r, s, u);
+    r = metal::fma(r, t, -1.06777877e-1f);
+    r = metal::fma(r, t, -6.34846687e-1f);
+    r = metal::fma(r, t, -1.28717512e-1f);
+    r = metal::fma(r, t, -t);
+    r = 1.0f - metal::exp(r);
+    r = metal::copysign(r, a);
+  } else {
+    r = -5.96761703e-4f;
+    r = metal::fma(r, s, 4.99119423e-3f);
+    r = metal::fma(r, s, -2.67681349e-2f);
+    r = metal::fma(r, s, 1.12819925e-1f);
+    r = metal::fma(r, s, -3.76125336e-1f);
+    r = metal::fma(r, s, 1.28379166e-1f);
+    r = metal::fma(r, a, a);
+  }
+  return r;
+}
+
+inline float omni_audio_gelu(float x) {
+  return 0.5f * x * (1.0f + omni_audio_erf(x * 0.7071067811865475f));
+}
 )";
+
+// Fuses 3x3 stride-2 pad-1 FP16 Conv2d (Cin=1) + Bias + GELU, eliding the large
+// pre-GELU activation buffer of conv2d1.
+const mx::fast::CustomKernelFunction &Conv2dC1GeluKernel() {
+  static const auto kernel = mx::fast::metal_kernel(
+      "omni_conv2d_3x3_s2_c1_gelu", {"x", "w", "bias"}, {"out"},
+      R"(
+        const int N = x_shape[0];
+        const int H_in = x_shape[1];
+        const int W_in = x_shape[2];
+        const int Cout = w_shape[0];
+        const int H_out = (H_in + 1) / 2;
+        const int W_out = (W_in + 1) / 2;
+        const int total_pixels = N * H_out * W_out;
+
+        const uint sg_id = simdgroup_index_in_threadgroup;
+        const uint lane = thread_index_in_simdgroup;
+        const int pix = static_cast<int>(threadgroup_position_in_grid.y) * 4 +
+            static_cast<int>(sg_id);
+        const int oc_base = static_cast<int>(threadgroup_position_in_grid.x) * 64;
+        if (pix >= total_pixels) {
+          return;
+        }
+
+        const int hw_out = H_out * W_out;
+        const int n = pix / hw_out;
+        const int rem = pix - n * hw_out;
+        const int oh = rem / W_out;
+        const int ow = rem - oh * W_out;
+
+        const int ih0 = oh * 2 - 1;
+        const int iw0 = ow * 2 - 1;
+        const device half *x_n = x + n * H_in * W_in;
+
+        float p[9];
+        #pragma clang loop unroll(full)
+        for (int kh = 0; kh < 3; ++kh) {
+          const int ih = ih0 + kh;
+          const bool h_ok = (ih >= 0 && ih < H_in);
+          const device half *x_row = h_ok ? (x_n + ih * W_in) : x_n;
+          #pragma clang loop unroll(full)
+          for (int kw = 0; kw < 3; ++kw) {
+            const int iw = iw0 + kw;
+            p[kh * 3 + kw] =
+                (h_ok && iw >= 0 && iw < W_in) ? float(x_row[iw]) : 0.0f;
+          }
+        }
+
+        device half *out_pix = out + static_cast<int64_t>(pix) * Cout;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 2; ++j) {
+          const int oc = oc_base + j * 32 + static_cast<int>(lane);
+          if (oc < Cout) {
+            const device half *w_oc = w + oc * 9;
+            float acc = float(bias[oc]);
+            #pragma clang loop unroll(full)
+            for (int k = 0; k < 9; ++k) {
+              acc = metal::fma(p[k], float(w_oc[k]), acc);
+            }
+            out_pix[oc] = half(omni_audio_gelu(acc));
+          }
+        }
+      )",
+      kAudioMmaHeader);
+  return kernel;
+}
+
+// Fuses 3x3 stride-2 pad-1 FP16 Conv2d (Cin % 32 == 0) + Bias + GELU using
+// half8x8 -> float8x8 MMA with compile-time unrolled 3x3 taps and exact BN=48
+// tiling for Cout=480 (or BN=32 fallback).
+const mx::fast::CustomKernelFunction &Conv2d3x3S2GeluKernel() {
+  static const auto kernel = mx::fast::metal_kernel("omni_conv2d_3x3_s2_gelu",
+                                                    {"x", "w", "bias"}, {"out"},
+                                                    R"(
+        constexpr int BM = 64;
+        constexpr int WM = 2;
+        constexpr int WN = 2;
+        constexpr int BK = 32;
+        constexpr int BK_PAD = 32 + 8;
+        constexpr int TM = BM / (8 * WM);
+        constexpr int TN = BN / (8 * WN);
+
+        const int N = x_shape[0];
+        const int H_in = x_shape[1];
+        const int W_in = x_shape[2];
+        const int Cin = x_shape[3];
+        const int Cout = w_shape[0];
+        const int H_out = (H_in + 1) / 2;
+        const int W_out = (W_in + 1) / 2;
+        const int hw_out = H_out * W_out;
+        const int M = N * hw_out;
+
+        const uint sg_id = simdgroup_index_in_threadgroup;
+        const uint sg_lane = thread_index_in_simdgroup;
+        const uint tid_idx = sg_id * 32 + sg_lane;
+
+        const int y_row = static_cast<int>(threadgroup_position_in_grid.y) * BM;
+        const int y_col = static_cast<int>(threadgroup_position_in_grid.x) * BN;
+        if (y_row >= M || y_col >= Cout) {
+          return;
+        }
+        const int num_m = metal::min(BM, M - y_row);
+
+        threadgroup half As[BM * BK_PAD];
+        threadgroup half Bs[BN * BK_PAD];
+
+        const short tm_off = 8 * (sg_id / WN);
+        const short tn_off = 8 * (sg_id % WN);
+        const short2 coord = omni_audio_mma_coord(sg_lane);
+        const short sm = coord.y;
+        const short sn = coord.x;
+
+        float2 C[TM][TN];
+        #pragma clang loop unroll(full)
+        for (short m = 0; m < TM; ++m) {
+          #pragma clang loop unroll(full)
+          for (short n = 0; n < TN; ++n) {
+            C[m][n] = float2(0.0f);
+          }
+        }
+
+        const int row_t = static_cast<int>(tid_idx) / 4;
+        const int col_t = (static_cast<int>(tid_idx) % 4) * 8;
+
+        int pix_n[2];
+        int pix_ih0[2];
+        int pix_iw0[2];
+        bool pix_in_m[2];
+        #pragma clang loop unroll(full)
+        for (int rp = 0; rp < 2; ++rp) {
+          const int r = row_t + rp * 32;
+          pix_in_m[rp] = (r < num_m);
+          const int pix = y_row + r;
+          const int n_idx = pix / hw_out;
+          const int rem = pix - n_idx * hw_out;
+          const int oh = rem / W_out;
+          const int ow = rem - oh * W_out;
+          pix_n[rp] = n_idx;
+          pix_ih0[rp] = oh * 2 - 1;
+          pix_iw0[rp] = ow * 2 - 1;
+        }
+
+        const int64_t in_n_stride = static_cast<int64_t>(H_in) * W_in * Cin;
+        const int64_t in_h_stride = static_cast<int64_t>(W_in) * Cin;
+        const int64_t w_oc_stride = static_cast<int64_t>(9) * Cin;
+
+        for (int kh = 0; kh < 3; ++kh) {
+          for (int kw = 0; kw < 3; ++kw) {
+            const int tap = kh * 3 + kw;
+            const device half *x_ptrs[2];
+            bool x_ok[2];
+            #pragma clang loop unroll(full)
+            for (int rp = 0; rp < 2; ++rp) {
+              const int ih = pix_ih0[rp] + kh;
+              const int iw = pix_iw0[rp] + kw;
+              x_ok[rp] =
+                  pix_in_m[rp] && (ih >= 0 && ih < H_in && iw >= 0 && iw < W_in);
+              x_ptrs[rp] = x_ok[rp]
+                  ? (x + pix_n[rp] * in_n_stride + ih * in_h_stride +
+                     iw * Cin + col_t)
+                  : x;
+            }
+            const int64_t w_tap_off = static_cast<int64_t>(tap) * Cin + col_t;
+
+            for (int ci = 0; ci < Cin; ci += BK) {
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+              #pragma clang loop unroll(full)
+              for (int rp = 0; rp < 2; ++rp) {
+                const int r = row_t + rp * 32;
+                if (x_ok[rp]) {
+                  *reinterpret_cast<threadgroup uint4 *>(
+                      As + r * BK_PAD + col_t) =
+                      *reinterpret_cast<const device uint4 *>(x_ptrs[rp] + ci);
+                } else {
+                  *reinterpret_cast<threadgroup uint4 *>(
+                      As + r * BK_PAD + col_t) = uint4(0);
+                }
+              }
+              *reinterpret_cast<threadgroup uint4 *>(
+                  Bs + row_t * BK_PAD + col_t) =
+                  *reinterpret_cast<const device uint4 *>(
+                      w + (y_col + row_t) * w_oc_stride + w_tap_off + ci);
+              if (BN == 48 && row_t < 16) {
+                *reinterpret_cast<threadgroup uint4 *>(
+                    Bs + (row_t + 32) * BK_PAD + col_t) =
+                    *reinterpret_cast<const device uint4 *>(
+                        w + (y_col + row_t + 32) * w_oc_stride + w_tap_off + ci);
+              }
+              threadgroup_barrier(mem_flags::mem_threadgroup);
+
+              #pragma clang loop unroll(full)
+              for (short kk = 0; kk < BK; kk += 8) {
+                simdgroup_barrier(mem_flags::mem_none);
+                half2 A_frag[TM];
+                #pragma clang loop unroll(full)
+                for (short m = 0; m < TM; ++m) {
+                  const short r = tm_off + m * (8 * WM) + sm;
+                  A_frag[m] = *reinterpret_cast<const threadgroup half2 *>(
+                      As + r * BK_PAD + kk + sn);
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+                half2 B_frag[TN];
+                #pragma clang loop unroll(full)
+                for (short n = 0; n < TN; ++n) {
+                  const short c0 = tn_off + n * (8 * WN) + sn;
+                  const short rk = kk + sm;
+                  B_frag[n] =
+                      half2(Bs[c0 * BK_PAD + rk], Bs[(c0 + 1) * BK_PAD + rk]);
+                }
+                simdgroup_barrier(mem_flags::mem_none);
+                #pragma clang loop unroll(full)
+                for (short m = 0; m < TM; ++m) {
+                  #pragma clang loop unroll(full)
+                  for (short n = 0; n < TN; ++n) {
+                    const short ns = (m % 2) ? (TN - 1 - n) : n;
+                    omni_audio_mma_f16_f32(
+                        C[m][ns], A_frag[m], B_frag[ns], C[m][ns]);
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        #pragma clang loop unroll(full)
+        for (short m = 0; m < TM; ++m) {
+          const int r = y_row + tm_off + m * (8 * WM) + sm;
+          if (r < M) {
+            #pragma clang loop unroll(full)
+            for (short n = 0; n < TN; ++n) {
+              const int c = y_col + tn_off + n * (8 * WN) + sn;
+              const half2 bv = *reinterpret_cast<const device half2 *>(bias + c);
+              const float v0 = omni_audio_gelu(C[m][n].x + float(bv.x));
+              const float v1 = omni_audio_gelu(C[m][n].y + float(bv.y));
+              *reinterpret_cast<device half2 *>(
+                  out + static_cast<int64_t>(r) * Cout + c) =
+                  half2(half(v0), half(v1));
+            }
+          }
+        }
+      )",
+                                                    kAudioMmaHeader);
+  return kernel;
+}
 
 // Single-pass FP16 GEMM (x @ w^T + bias [+ res]) avoiding MLX's 2-pass split-K
 // and FP32 staging buffer on medium token counts where 98+ tiles already fill
@@ -340,6 +614,23 @@ Qwen3ASR::Qwen3ASR(const nlohmann::json &config,
   mx::async_eval({layer_norm_params_, sinusoidal_positions_});
 
   fused_audio_qkv_.reserve(audio_.encoder_layers);
+  constexpr int kAudioFuseEvalChunk = 6;
+  std::vector<mx::array> pending_eval;
+  pending_eval.reserve(kAudioFuseEvalChunk * 2);
+  std::vector<std::string> pending_erase;
+  pending_erase.reserve(kAudioFuseEvalChunk * 3);
+  const auto flush_fused_audio = [&]() {
+    if (pending_eval.empty()) {
+      return;
+    } else {
+    }
+    mx::eval(pending_eval);
+    pending_eval.clear();
+    for (const std::string &prefix : pending_erase) {
+      checkpoint_.EraseLinear(prefix);
+    }
+    pending_erase.clear();
+  };
   for (int layer = 0; layer < audio_.encoder_layers; ++layer) {
     const std::string base =
         "audio_tower.layers." + std::to_string(layer) + ".self_attn.";
@@ -355,19 +646,54 @@ Qwen3ASR::Qwen3ASR(const nlohmann::json &config,
                                       checkpoint_.Weight(k_prefix + ".bias"),
                                       checkpoint_.Weight(v_prefix + ".bias")},
                                      0);
-    mx::eval({weight, bias});
-    checkpoint_.EraseLinear(q_prefix);
-    checkpoint_.EraseLinear(k_prefix);
-    checkpoint_.EraseLinear(v_prefix);
+    pending_eval.push_back(weight);
+    pending_eval.push_back(bias);
+    pending_erase.push_back(q_prefix);
+    pending_erase.push_back(k_prefix);
+    pending_erase.push_back(v_prefix);
     fused_audio_qkv_.push_back({std::move(weight), std::move(bias)});
+    if ((layer + 1) % kAudioFuseEvalChunk == 0) {
+      flush_fused_audio();
+    } else {
+    }
   }
+  flush_fused_audio();
 }
 
 mx::array Qwen3ASR::Conv2dGelu(const mx::array &x,
                                const std::string &prefix) const {
-  const mx::array conv_out =
-      mx::conv2d(x, checkpoint_.Weight(prefix + ".weight"), {2, 2}, {1, 1});
-  return ApplyBiasGelu(conv_out, checkpoint_.Weight(prefix + ".bias"));
+  const mx::array &w = checkpoint_.Weight(prefix + ".weight");
+  const mx::array &b = checkpoint_.Weight(prefix + ".bias");
+  if (UseAudioMetalKernels() && x.dtype() == mx::float16 &&
+      w.dtype() == mx::float16 && b.dtype() == mx::float16 && x.ndim() == 4 &&
+      w.ndim() == 4 && w.shape(1) == 3 && w.shape(2) == 3 &&
+      w.shape(3) == x.shape(3)) {
+    const int n_batch = x.shape(0);
+    const int h_out = (x.shape(1) + 1) / 2;
+    const int w_out = (x.shape(2) + 1) / 2;
+    const int c_in = x.shape(3);
+    const int c_out = w.shape(0);
+    const int total_pixels = n_batch * h_out * w_out;
+    if (c_in == 1 && (c_out % 16) == 0) {
+      const int grid_x = ((c_out + 63) / 64) * 32;
+      const int grid_y = ((total_pixels + 3) / 4) * 4;
+      return Conv2dC1GeluKernel()({x, w, b}, {{n_batch, h_out, w_out, c_out}},
+                                  {mx::float16}, {grid_x, grid_y, 1},
+                                  {32, 4, 1}, {}, std::nullopt, false, {})[0];
+    } else if ((c_in % 32) == 0 && ((c_out % 48) == 0 || (c_out % 32) == 0)) {
+      const int bn = (c_out % 48) == 0 ? 48 : 32;
+      const int grid_x = (c_out / bn) * 32;
+      const int grid_y = ((total_pixels + 63) / 64) * 4;
+      return Conv2d3x3S2GeluKernel()(
+          {x, w, b}, {{n_batch, h_out, w_out, c_out}}, {mx::float16},
+          {grid_x, grid_y, 1}, {32, 4, 1}, {{"BN", bn}}, std::nullopt, false,
+          {})[0];
+    } else {
+    }
+  } else {
+  }
+  const mx::array conv_out = mx::conv2d(x, w, {2, 2}, {1, 1});
+  return ApplyBiasGelu(conv_out, b);
 }
 
 mx::array Qwen3ASR::AudioEncoderLayer(

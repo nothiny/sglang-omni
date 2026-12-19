@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <utility>
 
@@ -213,6 +214,30 @@ int Qwen3ASRTranscriber::MaxNewTokens(size_t sample_count,
                             std::ceil(static_cast<double>(sample_count) /
                                       omni_common::kSampleRate *
                                       kOutputTokensPerAudioSecond)));
+}
+
+Qwen3ASRTranscriber::Prompt Qwen3ASRTranscriber::BuildPromptFromMel(
+    const mx::array &mel, size_t sample_count,
+    const TranscriptionOptions &options) const {
+  const int audio_token_count = TokenCount(mel.shape(-1), options.layout);
+  const std::vector<int> prompt_ids = PromptIds(audio_token_count, options);
+  const mx::array encoded_audio = model_.EncodeAudio(mel, options.layout);
+  const mx::array input_ids(
+      prompt_ids.data(), {1, static_cast<int>(prompt_ids.size())}, mx::int32);
+  mx::array embeddings = model_.EmbedTokens(input_ids);
+  const int audio_start = static_cast<int>(
+      std::find(prompt_ids.begin(), prompt_ids.end(), audio_pad_id_) -
+      prompt_ids.begin());
+  const int filled = std::min(audio_token_count, encoded_audio.shape(0));
+  const int hidden = embeddings.shape(2);
+  embeddings = mx::slice_update(
+      embeddings,
+      mx::expand_dims(mx::astype(mx::slice(encoded_audio, {0, 0},
+                                           {filled, encoded_audio.shape(1)}),
+                                 embeddings.dtype()),
+                      0),
+      {0, audio_start, 0}, {1, audio_start + filled, hidden});
+  return {embeddings, MaxNewTokens(sample_count, options)};
 }
 
 Qwen3ASRTranscriber::Prompt
@@ -500,16 +525,25 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
   TranscriptionOptions chunk_options = options;
   // The guesses are the whole recording's text, which no chunk is.
   chunk_options.guessed_token_ids.clear();
-  std::vector<std::string> texts;
+  std::vector<std::pair<size_t, size_t>> active_chunks;
   for (const auto &[start_sample, end_sample] :
        omni_common::BoundedEnergyCutChunks(
            samples, kMaxChunkSamples, kChunkSearchSamples,
            kChunkEnergyWindowSamples, kMinTailSamples)) {
-    if (omni_common::PeakIsSilent(samples.data() + start_sample,
-                                  end_sample - start_sample, kSilentPeak)) {
-      continue;
-    } else if (max_new_tokens != 0 &&
-               merged.generated_token_count >= max_new_tokens) {
+    if (!omni_common::PeakIsSilent(samples.data() + start_sample,
+                                   end_sample - start_sample, kSilentPeak)) {
+      active_chunks.emplace_back(start_sample, end_sample);
+    } else {
+    }
+  }
+  const omni_common::FinalStftFrame final_frame =
+      chunk_options.layout == AudioLayout::kReference
+          ? omni_common::FinalStftFrame::kDropped
+          : omni_common::FinalStftFrame::kKept;
+  std::future<omni_common::LogMelBuffer> next_mel_future;
+  std::vector<std::string> texts;
+  for (size_t idx = 0; idx < active_chunks.size(); ++idx) {
+    if (max_new_tokens != 0 && merged.generated_token_count >= max_new_tokens) {
       merged.finish_reason = FinishReason::kLength;
       break;
     } else if (max_new_tokens != 0) {
@@ -517,9 +551,30 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
           max_new_tokens - merged.generated_token_count;
     } else {
     }
+    std::optional<mx::array> precomputed_mel;
+    if (next_mel_future.valid()) {
+      const omni_common::LogMelBuffer buf = next_mel_future.get();
+      precomputed_mel =
+          mx::array(buf.data.data(),
+                    {omni_common::kMelBinCount, buf.frame_count}, mx::float32);
+    } else {
+    }
+    // Overlap the next chunk's pure-CPU LogMel (Accelerate vDSP + AMX BLAS)
+    // while the GPU runs AudioEncoder + Prefill + Decode for the current chunk.
+    if (idx + 1 < active_chunks.size()) {
+      const auto [next_start, next_end] = active_chunks[idx + 1];
+      next_mel_future = std::async(std::launch::async, [&, next_start, next_end,
+                                                        final_frame]() {
+        return omni_common::ComputeLogMelCpu(
+            samples.data() + next_start, next_end - next_start, final_frame);
+      });
+    } else {
+    }
+    const auto [start_sample, end_sample] = active_chunks[idx];
     const TranscriptionResult chunk = TranscribeChunk(
         {samples.begin() + start_sample, samples.begin() + end_sample},
-        chunk_options, cancel, nullptr);
+        chunk_options, cancel, nullptr,
+        precomputed_mel.has_value() ? &(*precomputed_mel) : nullptr);
     texts.push_back(chunk.text);
     if (!merged.language.has_value()) {
       merged.language = chunk.language;
@@ -539,7 +594,8 @@ TranscriptionResult Qwen3ASRTranscriber::Transcribe(
 
 TranscriptionResult Qwen3ASRTranscriber::TranscribeChunk(
     const std::vector<float> &samples, const TranscriptionOptions &options,
-    const std::atomic<bool> &cancel, RefreshReuse *reuse) const {
+    const std::atomic<bool> &cancel, RefreshReuse *reuse,
+    const mx::array *precomputed_mel) const {
   if (cancel.load()) {
     throw GenerationCancelled();
   } else {
@@ -592,9 +648,13 @@ TranscriptionResult Qwen3ASRTranscriber::TranscribeChunk(
         uses_draft ? draft_->NewCaches() : std::vector<KVCache>();
   }
   std::vector<KVCache> &caches = held.caches;
-  const mx::array embeddings = refresh.has_value()
-                                   ? refresh->embeddings
-                                   : BuildPrompt(samples, options).embeddings;
+  const mx::array embeddings =
+      refresh.has_value()
+          ? refresh->embeddings
+          : (precomputed_mel != nullptr
+                 ? BuildPromptFromMel(*precomputed_mel, samples.size(), options)
+                       .embeddings
+                 : BuildPrompt(samples, options).embeddings);
   if (uses_draft) {
     draft_statistics = draft_->Decode(
         model_.decoder(), embeddings, guessed_ids, max_new_tokens, 0, commit,

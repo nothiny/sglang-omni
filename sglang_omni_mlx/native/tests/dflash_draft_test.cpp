@@ -1189,6 +1189,97 @@ void TestPlainDecodeGreedyBatchCompaction() {
   }
 }
 
+void AddQuantized8BitLinear(omni_common::WeightMap &weights, std::mt19937 &rng,
+                            const std::string &prefix, int out_dim, int in_dim,
+                            float scale) {
+  const mx::array dense =
+      mx::astype(RandomMatrix(rng, {out_dim, in_dim}, scale), mx::bfloat16);
+  const auto parts = mx::quantize(dense, 64, 8);
+  weights.emplace(prefix + ".weight", parts[0]);
+  weights.emplace(prefix + ".scales", parts[1]);
+  weights.emplace(prefix + ".biases", parts[2]);
+}
+
+void TestQuantized8BitGateUpMma() {
+  constexpr int kLayers = 2;
+  constexpr int kHeads = 8;
+  constexpr int kKvHeads = 4;
+  constexpr int kHeadDim = 128;
+  constexpr int kHidden = kHeads * kHeadDim;
+  constexpr int kIntermediate = 1024;
+  constexpr int kVocab = 128;
+
+  std::mt19937 rng(777);
+  omni_common::WeightMap weights;
+  weights.emplace(
+      "embed_tokens.weight",
+      mx::astype(RandomMatrix(rng, {kVocab, kHidden}, 0.4f), mx::bfloat16));
+  weights.emplace("norm.weight",
+                  mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+  AddQuantized8BitLinear(weights, rng, "output_projection", kVocab, kHidden,
+                         0.3f);
+  for (int layer = 0; layer < kLayers; ++layer) {
+    const std::string prefix = "layers." + std::to_string(layer);
+    weights.emplace(prefix + ".input_layernorm.weight",
+                    mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+    weights.emplace(prefix + ".post_attention_layernorm.weight",
+                    mx::astype(NormWeights(rng, kHidden), mx::bfloat16));
+    weights.emplace(prefix + ".self_attn.q_norm.weight",
+                    mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+    weights.emplace(prefix + ".self_attn.k_norm.weight",
+                    mx::astype(NormWeights(rng, kHeadDim), mx::bfloat16));
+    AddQuantized8BitLinear(weights, rng, prefix + ".self_attn.q_proj",
+                           kHeads * kHeadDim, kHidden, 0.05f);
+    AddQuantized8BitLinear(weights, rng, prefix + ".self_attn.k_proj",
+                           kKvHeads * kHeadDim, kHidden, 0.05f);
+    AddQuantized8BitLinear(weights, rng, prefix + ".self_attn.v_proj",
+                           kKvHeads * kHeadDim, kHidden, 0.05f);
+    AddQuantized8BitLinear(weights, rng, prefix + ".self_attn.o_proj", kHidden,
+                           kHeads * kHeadDim, 0.05f);
+    AddQuantized8BitLinear(weights, rng, prefix + ".mlp.gate_proj",
+                           kIntermediate, kHidden, 0.05f);
+    AddQuantized8BitLinear(weights, rng, prefix + ".mlp.up_proj", kIntermediate,
+                           kHidden, 0.05f);
+    AddQuantized8BitLinear(weights, rng, prefix + ".mlp.down_proj", kHidden,
+                           kIntermediate, 0.05f);
+  }
+  const nlohmann::json config_json = {
+      {"quantization", {{"group_size", 64}, {"bits", 8}}},
+  };
+  omni_common::Checkpoint checkpoint(std::move(weights), config_json);
+  omni_common::Qwen3DecoderConfig cfg;
+  cfg.num_hidden_layers = kLayers;
+  cfg.num_attention_heads = kHeads;
+  cfg.num_key_value_heads = kKvHeads;
+  cfg.head_dim = kHeadDim;
+  cfg.rms_norm_eps = kRmsNormEps;
+  cfg.rope_theta = kRopeTheta;
+  cfg.has_query_key_norm = true;
+  cfg.traditional_rope = false;
+  cfg.hidden_size = kHidden;
+  cfg.vocab_size = kVocab;
+  omni_common::Qwen3Decoder decoder8(checkpoint, "", cfg);
+
+  // Exercise M = 8 (uses omni_gate_up_swiglu_mma_8bit) and verify consistency
+  // with step-by-step M = 1 forward on the same prompt tokens.
+  const std::vector<int> ids = {3, 17, 5, 42, 9, 61, 12, 88};
+  std::vector<omni_common::KVCache> batch_caches = decoder8.NewCaches();
+  const mx::array h_batch =
+      decoder8.Forward(PromptEmbeddings(decoder8, ids), batch_caches);
+  std::vector<omni_common::KVCache> step_caches = decoder8.NewCaches();
+  mx::array h_last = h_batch;
+  for (const int id : ids) {
+    h_last = decoder8.Forward(PromptEmbeddings(decoder8, {id}), step_caches);
+  }
+  const mx::array h_batch_last = mx::slice(h_batch, {0, 7, 0}, {1, 8, kHidden});
+  const mx::array diff = mx::max(mx::abs(mx::subtract(
+      mx::astype(h_batch_last, mx::float32), mx::astype(h_last, mx::float32))));
+  mx::eval(diff);
+  Require(diff.item<float>() < 0.08f,
+          "8-bit gate_up_swiglu MMA M=8 vs M=1 diff too large: " +
+              std::to_string(diff.item<float>()));
+}
+
 } // namespace
 
 int main() {
@@ -1201,6 +1292,7 @@ int main() {
     TestAdaptiveProbeResumes();
     TestBatchedRows();
     TestPlainDecodeGreedyBatchCompaction();
+    TestQuantized8BitGateUpMma();
   } catch (const std::exception &error) {
     std::cerr << "dflash_draft_test failed: " << error.what() << "\n";
     return 1;

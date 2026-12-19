@@ -45,6 +45,292 @@ constexpr int kProductTileRows = 32;
 constexpr int kGuessRoundTokens = 15;
 constexpr int kGuessRealignTokens = 16;
 
+const char *kDraftMmaHeader = R"(
+#include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
+
+inline constexpr short2 omni_draft_mma_coord(ushort simd_lane_id) {
+  const short qid = simd_lane_id / 4;
+  const short fm = (qid & 4) + ((simd_lane_id / 2) % 4);
+  const short fn = (qid & 2) * 2 + (simd_lane_id % 2) * 2;
+  return short2{fn, fm};
+}
+
+inline void omni_draft_mma_f32(
+    thread float2 &d,
+    thread const float2 &a,
+    thread const float2 &b,
+    thread const float2 &c) {
+  metal::simdgroup_float8x8 D_mat;
+  metal::simdgroup_float8x8 A_mat;
+  metal::simdgroup_float8x8 B_mat;
+  metal::simdgroup_float8x8 C_mat;
+  reinterpret_cast<thread float2 &>(A_mat.thread_elements()) = a;
+  reinterpret_cast<thread float2 &>(B_mat.thread_elements()) = b;
+  reinterpret_cast<thread float2 &>(C_mat.thread_elements()) = c;
+  metal::simdgroup_multiply_accumulate(D_mat, A_mat, B_mat, C_mat);
+  d = reinterpret_cast<thread float2 &>(D_mat.thread_elements());
+}
+)";
+
+// Fuses 8-bit (gs=64) Draft LM head MMA projection with per-row block argmax
+// for 2 <= M <= 16, eliding [M, draft_vocab] logits materialization.
+const mx::fast::CustomKernelFunction &DraftLmHeadArgmax8BitStage1Kernel() {
+  static const auto kernel = mx::fast::metal_kernel(
+      "omni_draft_lm_head_argmax_mma_8bit_s1", {"x", "w", "scales", "biases"},
+      {"block_vals", "block_idxs"},
+      R"(
+        constexpr int WK = 4;
+        constexpr int BK = 128;
+        constexpr int GS = 64;
+        constexpr short TN = BN / 8;
+
+        const int K = x_shape[x_ndim - 1];
+        int M = 1;
+        for (uint d = 0; d + 1 < x_ndim; ++d) {
+          M *= x_shape[d];
+        }
+        const int N = w_shape[0];
+        const int num_blocks = (N + BN - 1) / BN;
+
+        const uint sg_id = simdgroup_index_in_threadgroup;
+        const uint sg_lane = thread_index_in_simdgroup;
+        const short2 coord = omni_draft_mma_coord(sg_lane);
+        const short fn = coord.x;
+        const short fm = coord.y;
+
+        const int row_bytes = K;
+        const int row_scales = K / GS;
+        const int blk = static_cast<int>(threadgroup_position_in_grid.x);
+        const int y_col = blk * BN;
+        if (y_col >= N) {
+          return;
+        }
+
+        const int valid_fm_row0 = metal::min(y_col + fm, N - 1);
+        const device uint8_t *wl = reinterpret_cast<const device uint8_t *>(w) +
+            valid_fm_row0 * static_cast<int64_t>(row_bytes) + 16 * fn;
+        const int64_t s_off =
+            valid_fm_row0 * static_cast<int64_t>(row_scales) + (16 * fn) / GS;
+        const device T *sl = scales + s_off;
+        const device T *bl = biases + s_off;
+        const device T *xl = x + fn * static_cast<int64_t>(K) + 16 * fm;
+
+        bool x_rows[TM][2];
+        float2 C[TN][TM];
+        #pragma clang loop unroll(full)
+        for (short mt = 0; mt < TM; ++mt) {
+          #pragma clang loop unroll(full)
+          for (short j = 0; j < 2; ++j) {
+            x_rows[mt][j] = (8 * mt + fn + j) < M;
+          }
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            C[t][mt] = float2(0.0f);
+          }
+        }
+
+        for (int k = sg_id * BK; k < K; k += WK * BK) {
+          metal::vec<T, 8> xs[TM][2][2];
+          #pragma clang loop unroll(full)
+          for (short mt = 0; mt < TM; ++mt) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+              const device T *xr =
+                  xl + (8 * mt + j) * static_cast<int64_t>(K) + k;
+              #pragma clang loop unroll(full)
+              for (short h = 0; h < 2; ++h) {
+                xs[mt][j][h] = x_rows[mt][j]
+                    ? *reinterpret_cast<const device metal::vec<T, 8> *>(
+                          xr + 8 * h)
+                    : metal::vec<T, 8>(T(0));
+              }
+            }
+          }
+
+          float2 b_all[4][4][TM];
+          #pragma clang loop unroll(full)
+          for (short g = 0; g < 4; ++g) {
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 4; ++i) {
+              const short f = 4 * g + i;
+              #pragma clang loop unroll(full)
+              for (short mt = 0; mt < TM; ++mt) {
+                b_all[g][i][mt] = float2(
+                    static_cast<float>(xs[mt][0][f / 8][f % 8]),
+                    static_cast<float>(xs[mt][1][f / 8][f % 8]));
+              }
+            }
+          }
+
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            const int col_t = y_col + 8 * t + fm;
+            const int row_delta = (col_t < N) ? (col_t - valid_fm_row0) : 0;
+            const device uint4 *wp = reinterpret_cast<const device uint4 *>(
+                wl + row_delta * static_cast<int64_t>(row_bytes) + k);
+            const uint4 w0 = wp[0];
+            const uint4 w1 = wp[1];
+            const uint ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            const int64_t si =
+                row_delta * static_cast<int64_t>(row_scales) + (k / GS);
+            const float sc = static_cast<float>(sl[si]);
+            const float bs = static_cast<float>(bl[si]);
+            #pragma clang loop unroll(full)
+            for (short g = 0; g < 4; ++g) {
+              #pragma clang loop unroll(full)
+              for (short i = 0; i < 4; ++i) {
+                const uint p = ((ws[g] >> (8 * i)) & 0xffu) |
+                               (((ws[4 + g] >> (8 * i)) & 0xffu) << 16);
+                const half2 v =
+                    as_type<half2>(p | 0x64006400u) - half2(1024.0h);
+                const float2 a_frag(fma(static_cast<float>(v.x), sc, bs),
+                                    fma(static_cast<float>(v.y), sc, bs));
+                #pragma clang loop unroll(full)
+                for (short mt = 0; mt < TM; ++mt) {
+                  omni_draft_mma_f32(C[t][mt], a_frag, b_all[g][i][mt],
+                                     C[t][mt]);
+                }
+              }
+            }
+          }
+        }
+
+        constexpr int kTileElems = TN * TM * 2;
+        threadgroup float Ps[(WK - 1) * kTileElems * 32];
+        if (sg_id > 0) {
+          threadgroup float *p = Ps + (sg_id - 1) * kTileElems * 32 + sg_lane;
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            #pragma clang loop unroll(full)
+            for (short mt = 0; mt < TM; ++mt) {
+              #pragma clang loop unroll(full)
+              for (short j = 0; j < 2; ++j) {
+                p[((t * TM + mt) * 2 + j) * 32] = C[t][mt][j];
+              }
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0) {
+          for (int s = 0; s < WK - 1; ++s) {
+            const threadgroup float *p = Ps + s * kTileElems * 32 + sg_lane;
+            #pragma clang loop unroll(full)
+            for (short t = 0; t < TN; ++t) {
+              #pragma clang loop unroll(full)
+              for (short mt = 0; mt < TM; ++mt) {
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 2; ++j) {
+                  C[t][mt][j] += p[((t * TM + mt) * 2 + j) * 32];
+                }
+              }
+            }
+          }
+
+          #pragma clang loop unroll(full)
+          for (short mt = 0; mt < TM; ++mt) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+              float best_v = -INFINITY;
+              uint best_i = 0xffffffffu;
+              #pragma clang loop unroll(full)
+              for (short t = 0; t < TN; ++t) {
+                const int col = y_col + 8 * t + fm;
+                if (col < N) {
+                  const float v =
+                      static_cast<float>(static_cast<T>(C[t][mt][j]));
+                  const uint idx = static_cast<uint>(col);
+                  if (v > best_v || (v == best_v && idx < best_i)) {
+                    best_v = v;
+                    best_i = idx;
+                  }
+                }
+              }
+              const ushort masks[3] = {2, 4, 16};
+              #pragma clang loop unroll(full)
+              for (short m_idx = 0; m_idx < 3; ++m_idx) {
+                const float ov = simd_shuffle_xor(best_v, masks[m_idx]);
+                const uint oi = simd_shuffle_xor(best_i, masks[m_idx]);
+                if (ov > best_v || (ov == best_v && oi < best_i)) {
+                  best_v = ov;
+                  best_i = oi;
+                }
+              }
+              const int row = 8 * mt + fn + j;
+              if (fm == 0 && row < M) {
+                const int out_offset = row * num_blocks + blk;
+                block_vals[out_offset] = best_v;
+                block_idxs[out_offset] = best_i;
+              }
+            }
+          }
+        }
+      )",
+      kDraftMmaHeader);
+  return kernel;
+}
+
+const mx::fast::CustomKernelFunction &DraftArgmaxD2tStage2Kernel() {
+  static const auto kernel = mx::fast::metal_kernel(
+      "omni_draft_argmax_d2t_s2", {"block_vals", "block_idxs", "d2t"},
+      {"target_ids"},
+      R"(
+        constexpr int kThreads = 256;
+        constexpr int kSimds = kThreads / 32;
+        const int row = static_cast<int>(threadgroup_position_in_grid.y);
+        const int num_blocks = block_vals_shape[1];
+        const uint tid = thread_index_in_threadgroup;
+        const uint sg_id = simdgroup_index_in_threadgroup;
+        const uint sg_lane = thread_index_in_simdgroup;
+
+        const device float *rv = block_vals + row * num_blocks;
+        const device uint *ri = block_idxs + row * num_blocks;
+
+        float best_v = -INFINITY;
+        uint best_i = 0xffffffffu;
+        for (int b = static_cast<int>(tid); b < num_blocks; b += kThreads) {
+          const float v = rv[b];
+          const uint idx = ri[b];
+          if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+          }
+        }
+        for (ushort mask = 16; mask > 0; mask >>= 1) {
+          const float ov = simd_shuffle_xor(best_v, mask);
+          const uint oi = simd_shuffle_xor(best_i, mask);
+          if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+          }
+        }
+        threadgroup float s_vals[kSimds];
+        threadgroup uint s_idxs[kSimds];
+        if (sg_lane == 0) {
+          s_vals[sg_id] = best_v;
+          s_idxs[sg_id] = best_i;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0) {
+          best_v = (sg_lane < kSimds) ? s_vals[sg_lane] : -INFINITY;
+          best_i = (sg_lane < kSimds) ? s_idxs[sg_lane] : 0xffffffffu;
+          for (ushort mask = 4; mask > 0; mask >>= 1) {
+            const float ov = simd_shuffle_xor(best_v, mask);
+            const uint oi = simd_shuffle_xor(best_i, mask);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+              best_v = ov;
+              best_i = oi;
+            }
+          }
+          if (sg_lane == 0) {
+            target_ids[row] = static_cast<int32_t>(best_i) +
+                              static_cast<int32_t>(d2t[best_i]);
+          }
+        }
+      )");
+  return kernel;
+}
+
 // The position in guessed_ids after the last two committed tokens, when they
 // occur within kGuessRealignTokens of cursor (the nearest such place).
 std::optional<int> RealignGuesses(const std::vector<int> &guessed_ids,
@@ -312,17 +598,44 @@ mx::array DFlashDraft::ProposeBlocks(
   }
   const mx::array blocks =
       mx::reshape(hidden, {row_count, block_size_, hidden.shape(2)});
-  const mx::array draft_ids = mx::argmax(
-      checkpoint_.Linear(
-          checkpoint_.RmsNorm(mx::slice(blocks, {0, 1, 0}, blocks.shape()),
-                              "norm", decoder_.config().rms_norm_eps),
-          "lm_head"),
-      -1);
-  // note (wilsonzheng0327): the draft predicts a reduced vocabulary; d2t
-  // holds each draft id's offset to its target id.
-  return mx::astype(
-      mx::add(draft_ids, mx::take(checkpoint_.Weight("d2t"), draft_ids, 0)),
-      mx::int32);
+  const mx::array normed =
+      checkpoint_.RmsNorm(mx::slice(blocks, {0, 1, 0}, blocks.shape()), "norm",
+                          decoder_.config().rms_norm_eps);
+  const int proposal_rows = row_count * (block_size_ - 1);
+  const mx::array &d2t = checkpoint_.Weight("d2t");
+  const QuantizationConfig lm_quant = checkpoint_.Quantization("lm_head");
+  if (mx::default_device().type == mx::Device::DeviceType::gpu &&
+      proposal_rows >= 2 && proposal_rows <= 16 &&
+      (normed.dtype() == mx::bfloat16 || normed.dtype() == mx::float16) &&
+      (normed.shape(-1) % 128) == 0 && checkpoint_.Has("lm_head.scales") &&
+      checkpoint_.Has("lm_head.biases") && !checkpoint_.Has("lm_head.bias") &&
+      lm_quant.bits == 8 && lm_quant.group_size == 64 &&
+      lm_quant.mode == "affine" && d2t.ndim() == 1 &&
+      (d2t.dtype() == mx::int32 || d2t.dtype() == mx::int64)) {
+    constexpr int kBn = 32;
+    const mx::array &lm_w = checkpoint_.Weight("lm_head.weight");
+    const int vocab_size = lm_w.shape(0);
+    const int num_blocks = (vocab_size + kBn - 1) / kBn;
+    const int tm = proposal_rows > 8 ? 2 : 1;
+    const std::vector<mx::array> stage1 = DraftLmHeadArgmax8BitStage1Kernel()(
+        {normed, lm_w, checkpoint_.Weight("lm_head.scales"),
+         checkpoint_.Weight("lm_head.biases")},
+        {{proposal_rows, num_blocks}, {proposal_rows, num_blocks}},
+        {mx::float32, mx::uint32}, {num_blocks * 32, 4, 1}, {32, 4, 1},
+        {{"T", normed.dtype()}, {"BN", kBn}, {"TM", tm}}, std::nullopt, false,
+        {});
+    return DraftArgmaxD2tStage2Kernel()(
+        {stage1[0], stage1[1], d2t}, {{row_count, block_size_ - 1}},
+        {mx::int32}, {256, proposal_rows, 1}, {256, 1, 1}, {}, std::nullopt,
+        false, {})[0];
+  } else {
+    const mx::array draft_ids =
+        mx::argmax(checkpoint_.Linear(normed, "lm_head"), -1);
+    // note (wilsonzheng0327): the draft predicts a reduced vocabulary; d2t
+    // holds each draft id's offset to its target id.
+    return mx::astype(mx::add(draft_ids, mx::take(d2t, draft_ids, 0)),
+                      mx::int32);
+  }
 }
 
 DraftPolicy ParseDraftPolicy(const std::string &value) {

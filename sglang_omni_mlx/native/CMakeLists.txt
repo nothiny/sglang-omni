@@ -84,7 +84,7 @@ add_library(common STATIC
   src/common/worker.cpp)
 target_include_directories(common PUBLIC src)
 target_link_libraries(common PUBLIC mlx nlohmann_json::nlohmann_json pcre2-8-static
-  "-framework CoreFoundation" PRIVATE yaml-cpp::yaml-cpp)
+  "-framework CoreFoundation" "-framework Accelerate" PRIVATE yaml-cpp::yaml-cpp)
 target_compile_options(common PUBLIC ${MLX_CXX_FLAGS} PRIVATE -Wall -Wextra)
 # Note (Jiaxin Deng): npz keeps the no-fused-multiply-add rounding it was built
 # with as part of whisper_asr, and reference_audio as part of cosyvoice3.

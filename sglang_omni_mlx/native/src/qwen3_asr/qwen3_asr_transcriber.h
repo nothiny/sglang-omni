@@ -157,7 +157,8 @@ private:
   omni_common::TranscriptionResult
   TranscribeChunk(const std::vector<float> &samples,
                   const TranscriptionOptions &options,
-                  const std::atomic<bool> &cancel, RefreshReuse *reuse) const;
+                  const std::atomic<bool> &cancel, RefreshReuse *reuse,
+                  const mlx::core::array *precomputed_mel = nullptr) const;
   struct Prompt {
     mlx::core::array embeddings;
     int max_new_tokens;
@@ -166,6 +167,8 @@ private:
   // token budget.
   Prompt BuildPrompt(const std::vector<float> &samples,
                      const TranscriptionOptions &options) const;
+  Prompt BuildPromptFromMel(const mlx::core::array &mel, size_t sample_count,
+                            const TranscriptionOptions &options) const;
   struct RefreshPrompt {
     // The prompt after the positions held has keys and values for.
     mlx::core::array embeddings;

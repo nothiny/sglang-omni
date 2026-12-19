@@ -4,9 +4,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+
+#ifdef __APPLE__
+#ifndef ACCELERATE_NEW_LAPACK
+#define ACCELERATE_NEW_LAPACK
+#endif
+#include <Accelerate/Accelerate.h>
+#endif
 
 namespace omni_common {
 
@@ -232,6 +240,18 @@ const std::vector<float> &PeriodicHannWindow() {
   return window;
 }
 
+const mx::array &CachedHannWindowArray() {
+  static const mx::array *const window =
+      new mx::array(PeriodicHannWindow().data(), {kFftSize}, mx::float32);
+  return *window;
+}
+
+const mx::array &CachedMelFilterBankArray() {
+  static const mx::array *const filters = new mx::array(
+      MelFilterBank().data(), {kFftSize / 2 + 1, kMelBinCount}, mx::float32);
+  return *filters;
+}
+
 mx::array LogMel(const std::vector<float> &samples,
                  FinalStftFrame final_frame) {
   std::vector<float> padded_samples = samples;
@@ -251,15 +271,14 @@ mx::array LogMel(const std::vector<float> &samples,
   const int frame_count = 1 + (padded.shape(0) - kFftSize) / kHopLength;
   const mx::array frames =
       mx::as_strided(padded, {frame_count, kFftSize}, {kHopLength, 1}, 0);
-  const mx::array window(PeriodicHannWindow().data(), {kFftSize}, mx::float32);
+  const mx::array &window = CachedHannWindowArray();
   mx::array power =
       mx::square(mx::abs(mx::fft::rfft(mx::multiply(frames, window), 1)));
   if (final_frame == FinalStftFrame::kDropped) {
     power = mx::slice(power, {0, 0}, {power.shape(0) - 1, power.shape(1)});
   } else {
   }
-  const mx::array filters(MelFilterBank().data(),
-                          {kFftSize / 2 + 1, kMelBinCount}, mx::float32);
+  const mx::array &filters = CachedMelFilterBankArray();
   mx::array log_spectrum = mx::log10(
       mx::maximum(mx::matmul(power, filters), mx::array(kLogMelFloor)));
   log_spectrum =
@@ -267,6 +286,131 @@ mx::array LogMel(const std::vector<float> &samples,
                                              mx::array(kLogMelDynamicRange)));
   return mx::transpose(
       mx::divide(mx::add(log_spectrum, mx::array(4.0f)), mx::array(4.0f)));
+}
+
+const std::vector<float> &WindowedDftBasis() {
+  static const std::vector<float> basis = []() {
+    constexpr int freq_bins = kFftSize / 2 + 1;
+    constexpr int cols = freq_bins * 2;
+    const std::vector<float> &window = PeriodicHannWindow();
+    std::vector<float> table(static_cast<size_t>(kFftSize) * cols);
+    const double two_pi_over_n = 2.0 * M_PI / static_cast<double>(kFftSize);
+    for (int n = 0; n < kFftSize; ++n) {
+      const double w = static_cast<double>(window[n]);
+      float *row = table.data() + static_cast<size_t>(n) * cols;
+      for (int k = 0; k < freq_bins; ++k) {
+        const double angle = two_pi_over_n * static_cast<double>(k * n);
+        row[2 * k] = static_cast<float>(w * std::cos(angle));
+        row[2 * k + 1] = static_cast<float>(-w * std::sin(angle));
+      }
+    }
+    return table;
+  }();
+  return basis;
+}
+
+LogMelBuffer ComputeLogMelCpu(const float *samples, size_t sample_count,
+                              FinalStftFrame final_frame) {
+  const size_t min_count = std::max<size_t>(sample_count, kFftSize);
+  constexpr size_t padding = kFftSize / 2;
+  std::vector<float> padded(min_count + 2 * padding, 0.0f);
+  std::memcpy(padded.data() + padding, samples, sample_count * sizeof(float));
+  for (size_t i = 0; i < padding; ++i) {
+    padded[i] = padded[padding + (padding - i)];
+    padded[padding + min_count + i] = padded[padding + min_count - 2 - i];
+  }
+  const int raw_frame_count =
+      1 + static_cast<int>((padded.size() - kFftSize) / kHopLength);
+  const int frame_count = final_frame == FinalStftFrame::kDropped
+                              ? raw_frame_count - 1
+                              : raw_frame_count;
+  constexpr int freq_bins = kFftSize / 2 + 1;
+  constexpr int dft_cols = freq_bins * 2;
+  const std::vector<float> &filters = MelFilterBank();
+  std::vector<float> power(static_cast<size_t>(frame_count) * freq_bins, 0.0f);
+  std::vector<float> mel_power(static_cast<size_t>(frame_count) * kMelBinCount,
+                               0.0f);
+#ifdef __APPLE__
+  // Windowed real-to-complex length-400 STFT + mel projection via two AMX
+  // cblas_sgemm calls (vDSP_DFT_zrop does not support factor-25 length 400).
+  const std::vector<float> &dft_basis = WindowedDftBasis();
+  std::vector<float> frames_buf(static_cast<size_t>(frame_count) * kFftSize);
+  for (int t = 0; t < frame_count; ++t) {
+    std::memcpy(frames_buf.data() + static_cast<size_t>(t) * kFftSize,
+                padded.data() + static_cast<size_t>(t) * kHopLength,
+                kFftSize * sizeof(float));
+  }
+  std::vector<float> spectrum(static_cast<size_t>(frame_count) * dft_cols);
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, frame_count, dft_cols,
+              kFftSize, 1.0f, frames_buf.data(), kFftSize, dft_basis.data(),
+              dft_cols, 0.0f, spectrum.data(), dft_cols);
+  for (int t = 0; t < frame_count; ++t) {
+    const float *s_row = spectrum.data() + static_cast<size_t>(t) * dft_cols;
+    float *p_row = power.data() + static_cast<size_t>(t) * freq_bins;
+    for (int k = 0; k < freq_bins; ++k) {
+      const float re = s_row[2 * k];
+      const float im = s_row[2 * k + 1];
+      p_row[k] = re * re + im * im;
+    }
+  }
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, frame_count,
+              kMelBinCount, freq_bins, 1.0f, power.data(), freq_bins,
+              filters.data(), kMelBinCount, 0.0f, mel_power.data(),
+              kMelBinCount);
+#else
+  const std::vector<float> &window = PeriodicHannWindow();
+  const float two_pi_over_n =
+      2.0f * static_cast<float>(M_PI) / static_cast<float>(kFftSize);
+  for (int t = 0; t < frame_count; ++t) {
+    const float *frame_ptr =
+        padded.data() + static_cast<size_t>(t) * kHopLength;
+    float *p_row = power.data() + static_cast<size_t>(t) * freq_bins;
+    for (int k = 0; k < freq_bins; ++k) {
+      float re = 0.0f;
+      float im = 0.0f;
+      for (int n = 0; n < kFftSize; ++n) {
+        const float v = frame_ptr[n] * window[n];
+        const float angle = two_pi_over_n * static_cast<float>(k * n);
+        re += v * std::cos(angle);
+        im -= v * std::sin(angle);
+      }
+      p_row[k] = re * re + im * im;
+    }
+  }
+  for (int t = 0; t < frame_count; ++t) {
+    const float *p_row = power.data() + static_cast<size_t>(t) * freq_bins;
+    float *m_row = mel_power.data() + static_cast<size_t>(t) * kMelBinCount;
+    for (int f = 0; f < freq_bins; ++f) {
+      const float pv = p_row[f];
+      const float *w_row =
+          filters.data() + static_cast<size_t>(f) * kMelBinCount;
+      for (int m = 0; m < kMelBinCount; ++m) {
+        m_row[m] += pv * w_row[m];
+      }
+    }
+  }
+#endif
+  float max_log = -std::numeric_limits<float>::infinity();
+  for (float &v : mel_power) {
+    v = std::log10(std::max(v, kLogMelFloor));
+    if (v > max_log) {
+      max_log = v;
+    } else {
+    }
+  }
+  const float floor_val = max_log - kLogMelDynamicRange;
+  LogMelBuffer result;
+  result.frame_count = frame_count;
+  result.data.resize(static_cast<size_t>(kMelBinCount) * frame_count);
+  for (int t = 0; t < frame_count; ++t) {
+    const float *src = mel_power.data() + static_cast<size_t>(t) * kMelBinCount;
+    for (int m = 0; m < kMelBinCount; ++m) {
+      const float clamped = std::max(src[m], floor_val);
+      result.data[static_cast<size_t>(m) * frame_count + t] =
+          (clamped + 4.0f) * 0.25f;
+    }
+  }
+  return result;
 }
 
 mx::array WhisperWindowFeatures(const float *samples, int sample_count,

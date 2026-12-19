@@ -670,7 +670,8 @@ const mx::fast::CustomKernelFunction &SinglePassQmm4OptResKernel() {
             const int r = row_t + rm;
             if (r < num_m) {
               *reinterpret_cast<threadgroup uint4 *>(Xs + r * BK_PAD + col_t) =
-                  *reinterpret_cast<const device uint4 *>(x + (y_row + r) * K + k + col_t);
+                  *reinterpret_cast<const device uint4 *>(
+                      x + (y_row + r) * K + k + col_t);
             } else {
               *reinterpret_cast<threadgroup uint4 *>(Xs + r * BK_PAD + col_t) = uint4(0);
             }
@@ -752,6 +753,436 @@ const mx::fast::CustomKernelFunction &SinglePassQmm4OptResKernel() {
         }
       )",
                              kDecoderMmaHeader);
+  return kernel;
+}
+
+// Fuses Prefill 4-bit (gs=64) gate + up QMM and SwiGLU into one kernel,
+// reusing Xs across gate/up tiles and eliding [M, 2*D] staging + swiglu_cat.
+const mx::fast::CustomKernelFunction &PrefillGateUpSwigluQmm4Kernel() {
+  static const auto kernel = mx::fast::metal_kernel(
+      "omni_qmm4_gate_up_swiglu", {"x", "w", "scales", "biases"}, {"out"},
+      R"(
+        using Vec2T = metal::vec<T, 2>;
+        constexpr int WM = 2;
+        constexpr int WN = 2;
+        constexpr int BK = 32;
+        constexpr int BK_PAD = 32 + 8;
+        constexpr int TM = BM / (8 * WM);
+        constexpr int TN = BN / (8 * WN);
+        constexpr int GS = 64;
+
+        const int K = x_shape[x_ndim - 1];
+        int M = 1;
+        for (uint d = 0; d + 1 < x_ndim; ++d) {
+          M *= x_shape[d];
+        }
+        const int D = w_shape[0] / 2;
+        const int K_w_bytes = K / 2;
+        const int K_g = K / GS;
+
+        threadgroup T Xs[BM * BK_PAD];
+        threadgroup T Ws[BN * BK_PAD];
+
+        const uint sg_id = simdgroup_index_in_threadgroup;
+        const uint sg_lane = thread_index_in_simdgroup;
+        const uint tid_idx = sg_id * 32 + sg_lane;
+
+        const int y_row = static_cast<int>(threadgroup_position_in_grid.y) * BM;
+        const int y_col = static_cast<int>(threadgroup_position_in_grid.x) * BN;
+        if (y_row >= M || y_col >= D) {
+          return;
+        }
+        const int num_m = metal::min(BM, M - y_row);
+
+        const short tm_off = 8 * (sg_id / WN);
+        const short tn_off = 8 * (sg_id % WN);
+        const short2 coord = omni_qmv_mma_coord(sg_lane);
+        const short sm = coord.y;
+        const short sn = coord.x;
+
+        float2 Cg[TM][TN];
+        float2 Cu[TM][TN];
+        #pragma clang loop unroll(full)
+        for (short m = 0; m < TM; ++m) {
+          #pragma clang loop unroll(full)
+          for (short n = 0; n < TN; ++n) {
+            Cg[m][n] = float2(0.0f);
+            Cu[m][n] = float2(0.0f);
+          }
+        }
+
+        const int row_t = static_cast<int>(tid_idx) / 4;
+        const int col_t = (static_cast<int>(tid_idx) % 4) * 8;
+
+        for (int k = 0; k < K; k += BK) {
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          #pragma clang loop unroll(full)
+          for (int rm = 0; rm < BM; rm += 32) {
+            const int r = row_t + rm;
+            if (r < num_m) {
+              *reinterpret_cast<threadgroup uint4 *>(Xs + r * BK_PAD + col_t) =
+                  *reinterpret_cast<const device uint4 *>(
+                      x + (y_row + r) * K + k + col_t);
+            } else {
+              *reinterpret_cast<threadgroup uint4 *>(Xs + r * BK_PAD + col_t) =
+                  uint4(0);
+            }
+          }
+          const int g_idx = (k + col_t) / GS;
+
+          #pragma clang loop unroll(full)
+          for (int rn = 0; rn < BN; rn += 32) {
+            const int r = row_t + rn;
+            const int w_row = y_col + r;
+            const uint32_t packed = *reinterpret_cast<const device uint32_t *>(
+                reinterpret_cast<const device uint8_t *>(w) +
+                w_row * K_w_bytes + ((k + col_t) / 2));
+            const float s = static_cast<float>(scales[w_row * K_g + g_idx]);
+            const float b = static_cast<float>(biases[w_row * K_g + g_idx]);
+            threadgroup Vec2T *wd =
+                reinterpret_cast<threadgroup Vec2T *>(Ws + r * BK_PAD + col_t);
+            const uint32_t p0 =
+                ((packed & 0x0000000fu)) | (((packed >> 4) & 0x0000000fu) << 16);
+            const uint32_t p1 = (((packed >> 8) & 0x0000000fu)) |
+                                (((packed >> 12) & 0x0000000fu) << 16);
+            const uint32_t p2 = (((packed >> 16) & 0x0000000fu)) |
+                                (((packed >> 20) & 0x0000000fu) << 16);
+            const uint32_t p3 = (((packed >> 24) & 0x0000000fu)) |
+                                (((packed >> 28) & 0x0000000fu) << 16);
+            const half2 h0 = as_type<half2>(p0 | 0x64006400u) - half2(1024.0h);
+            const half2 h1 = as_type<half2>(p1 | 0x64006400u) - half2(1024.0h);
+            const half2 h2 = as_type<half2>(p2 | 0x64006400u) - half2(1024.0h);
+            const half2 h3 = as_type<half2>(p3 | 0x64006400u) - half2(1024.0h);
+            wd[0] = Vec2T(T(fma(float(h0.x), s, b)), T(fma(float(h0.y), s, b)));
+            wd[1] = Vec2T(T(fma(float(h1.x), s, b)), T(fma(float(h1.y), s, b)));
+            wd[2] = Vec2T(T(fma(float(h2.x), s, b)), T(fma(float(h2.y), s, b)));
+            wd[3] = Vec2T(T(fma(float(h3.x), s, b)), T(fma(float(h3.y), s, b)));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          #pragma clang loop unroll(full)
+          for (short kk = 0; kk < BK; kk += 8) {
+            simdgroup_barrier(mem_flags::mem_none);
+            Vec2T A_frag[TM];
+            #pragma clang loop unroll(full)
+            for (short m = 0; m < TM; ++m) {
+              const short r = tm_off + m * (8 * WM) + sm;
+              A_frag[m] = *reinterpret_cast<const threadgroup Vec2T *>(
+                  Xs + r * BK_PAD + kk + sn);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            Vec2T B_frag[TN];
+            #pragma clang loop unroll(full)
+            for (short n = 0; n < TN; ++n) {
+              const short c0 = tn_off + n * (8 * WN) + sn;
+              const short rk = kk + sm;
+              B_frag[n] = Vec2T(Ws[c0 * BK_PAD + rk], Ws[(c0 + 1) * BK_PAD + rk]);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma clang loop unroll(full)
+            for (short m = 0; m < TM; ++m) {
+              #pragma clang loop unroll(full)
+              for (short n = 0; n < TN; ++n) {
+                const short ns = (m % 2) ? (TN - 1 - n) : n;
+                omni_mma_t_f32(Cg[m][ns], A_frag[m], B_frag[ns], Cg[m][ns]);
+              }
+            }
+          }
+
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          #pragma clang loop unroll(full)
+          for (int rn = 0; rn < BN; rn += 32) {
+            const int r = row_t + rn;
+            const int w_row = D + y_col + r;
+            const uint32_t packed = *reinterpret_cast<const device uint32_t *>(
+                reinterpret_cast<const device uint8_t *>(w) +
+                w_row * K_w_bytes + ((k + col_t) / 2));
+            const float s = static_cast<float>(scales[w_row * K_g + g_idx]);
+            const float b = static_cast<float>(biases[w_row * K_g + g_idx]);
+            threadgroup Vec2T *wd =
+                reinterpret_cast<threadgroup Vec2T *>(Ws + r * BK_PAD + col_t);
+            const uint32_t p0 =
+                ((packed & 0x0000000fu)) | (((packed >> 4) & 0x0000000fu) << 16);
+            const uint32_t p1 = (((packed >> 8) & 0x0000000fu)) |
+                                (((packed >> 12) & 0x0000000fu) << 16);
+            const uint32_t p2 = (((packed >> 16) & 0x0000000fu)) |
+                                (((packed >> 20) & 0x0000000fu) << 16);
+            const uint32_t p3 = (((packed >> 24) & 0x0000000fu)) |
+                                (((packed >> 28) & 0x0000000fu) << 16);
+            const half2 h0 = as_type<half2>(p0 | 0x64006400u) - half2(1024.0h);
+            const half2 h1 = as_type<half2>(p1 | 0x64006400u) - half2(1024.0h);
+            const half2 h2 = as_type<half2>(p2 | 0x64006400u) - half2(1024.0h);
+            const half2 h3 = as_type<half2>(p3 | 0x64006400u) - half2(1024.0h);
+            wd[0] = Vec2T(T(fma(float(h0.x), s, b)), T(fma(float(h0.y), s, b)));
+            wd[1] = Vec2T(T(fma(float(h1.x), s, b)), T(fma(float(h1.y), s, b)));
+            wd[2] = Vec2T(T(fma(float(h2.x), s, b)), T(fma(float(h2.y), s, b)));
+            wd[3] = Vec2T(T(fma(float(h3.x), s, b)), T(fma(float(h3.y), s, b)));
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          #pragma clang loop unroll(full)
+          for (short kk = 0; kk < BK; kk += 8) {
+            simdgroup_barrier(mem_flags::mem_none);
+            Vec2T A_frag[TM];
+            #pragma clang loop unroll(full)
+            for (short m = 0; m < TM; ++m) {
+              const short r = tm_off + m * (8 * WM) + sm;
+              A_frag[m] = *reinterpret_cast<const threadgroup Vec2T *>(
+                  Xs + r * BK_PAD + kk + sn);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            Vec2T B_frag[TN];
+            #pragma clang loop unroll(full)
+            for (short n = 0; n < TN; ++n) {
+              const short c0 = tn_off + n * (8 * WN) + sn;
+              const short rk = kk + sm;
+              B_frag[n] = Vec2T(Ws[c0 * BK_PAD + rk], Ws[(c0 + 1) * BK_PAD + rk]);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma clang loop unroll(full)
+            for (short m = 0; m < TM; ++m) {
+              #pragma clang loop unroll(full)
+              for (short n = 0; n < TN; ++n) {
+                const short ns = (m % 2) ? (TN - 1 - n) : n;
+                omni_mma_t_f32(Cu[m][ns], A_frag[m], B_frag[ns], Cu[m][ns]);
+              }
+            }
+          }
+        }
+
+        #pragma clang loop unroll(full)
+        for (short m = 0; m < TM; ++m) {
+          const int r = y_row + tm_off + m * (8 * WM) + sm;
+          if (r < M) {
+            #pragma clang loop unroll(full)
+            for (short n = 0; n < TN; ++n) {
+              const int c = y_col + tn_off + n * (8 * WN) + sn;
+              const float g0 = float(T(Cg[m][n].x));
+              const float g1 = float(T(Cg[m][n].y));
+              const float u0 = float(T(Cu[m][n].x));
+              const float u1 = float(T(Cu[m][n].y));
+              const float o0 = (g0 / (1.0f + metal::exp(-g0))) * u0;
+              const float o1 = (g1 / (1.0f + metal::exp(-g1))) * u1;
+              *reinterpret_cast<device Vec2T *>(out + r * D + c) =
+                  Vec2T(T(o0), T(o1));
+            }
+          }
+        }
+      )",
+      kDecoderMmaHeader);
+  return kernel;
+}
+
+// Fuses 8-bit (gs=64) gate + up MMA projections and SwiGLU for 2 <= M <= 16
+// (used by 8-bit DFlash draft models).
+const mx::fast::CustomKernelFunction &FusedGateUpSwigluMma8BitKernel() {
+  static const auto kernel = mx::fast::metal_kernel(
+      "omni_gate_up_swiglu_mma_8bit", {"x", "w", "scales", "biases"}, {"out"},
+      R"(
+        constexpr int WK = 4;
+        constexpr int BK = 128;
+        constexpr int GS = 64;
+        constexpr short TN = BN / 8;
+
+        const int K = x_shape[x_ndim - 1];
+        int M = 1;
+        for (uint d = 0; d + 1 < x_ndim; ++d) {
+          M *= x_shape[d];
+        }
+        const int D = w_shape[0] / 2;
+
+        const uint sg_id = simdgroup_index_in_threadgroup;
+        const uint sg_lane = thread_index_in_simdgroup;
+        const short2 coord = omni_qmv_mma_coord(sg_lane);
+        const short fn = coord.x;
+        const short fm = coord.y;
+
+        const int row_bytes = K;
+        const int row_scales = K / GS;
+        const int y_col = static_cast<int>(threadgroup_position_in_grid.x) * BN;
+        if (y_col >= D) {
+          return;
+        }
+
+        const device uint8_t *wl_g = reinterpret_cast<const device uint8_t *>(w) +
+            (y_col + fm) * static_cast<int64_t>(row_bytes) + 16 * fn;
+        const device uint8_t *wl_u = wl_g + D * static_cast<int64_t>(row_bytes);
+
+        const int64_t s_off_g =
+            (y_col + fm) * static_cast<int64_t>(row_scales) + (16 * fn) / GS;
+        const int64_t s_off_u = s_off_g + D * static_cast<int64_t>(row_scales);
+        const device T *sl_g = scales + s_off_g;
+        const device T *bl_g = biases + s_off_g;
+        const device T *sl_u = scales + s_off_u;
+        const device T *bl_u = biases + s_off_u;
+        const device T *xl = x + fn * static_cast<int64_t>(K) + 16 * fm;
+
+        bool x_rows[TM][2];
+        float2 Cg[TN][TM];
+        float2 Cu[TN][TM];
+        #pragma clang loop unroll(full)
+        for (short mt = 0; mt < TM; ++mt) {
+          #pragma clang loop unroll(full)
+          for (short j = 0; j < 2; ++j) {
+            x_rows[mt][j] = (8 * mt + fn + j) < M;
+          }
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            Cg[t][mt] = float2(0.0f);
+            Cu[t][mt] = float2(0.0f);
+          }
+        }
+
+        for (int k = sg_id * BK; k < K; k += WK * BK) {
+          metal::vec<T, 8> xs[TM][2][2];
+          #pragma clang loop unroll(full)
+          for (short mt = 0; mt < TM; ++mt) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+              const device T *xr =
+                  xl + (8 * mt + j) * static_cast<int64_t>(K) + k;
+              #pragma clang loop unroll(full)
+              for (short h = 0; h < 2; ++h) {
+                xs[mt][j][h] = x_rows[mt][j]
+                    ? *reinterpret_cast<const device metal::vec<T, 8> *>(
+                          xr + 8 * h)
+                    : metal::vec<T, 8>(T(0));
+              }
+            }
+          }
+
+          float2 b_all[4][4][TM];
+          #pragma clang loop unroll(full)
+          for (short g = 0; g < 4; ++g) {
+            #pragma clang loop unroll(full)
+            for (short i = 0; i < 4; ++i) {
+              const short f = 4 * g + i;
+              #pragma clang loop unroll(full)
+              for (short mt = 0; mt < TM; ++mt) {
+                b_all[g][i][mt] = float2(
+                    static_cast<float>(xs[mt][0][f / 8][f % 8]),
+                    static_cast<float>(xs[mt][1][f / 8][f % 8]));
+              }
+            }
+          }
+
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            const device uint4 *wp = reinterpret_cast<const device uint4 *>(
+                wl_g + 8 * t * static_cast<int64_t>(row_bytes) + k);
+            const uint4 w0 = wp[0];
+            const uint4 w1 = wp[1];
+            const uint ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            const int64_t si =
+                8 * t * static_cast<int64_t>(row_scales) + (k / GS);
+            const float sc = static_cast<float>(sl_g[si]);
+            const float bs = static_cast<float>(bl_g[si]);
+            #pragma clang loop unroll(full)
+            for (short g = 0; g < 4; ++g) {
+              #pragma clang loop unroll(full)
+              for (short i = 0; i < 4; ++i) {
+                const uint p = ((ws[g] >> (8 * i)) & 0xffu) |
+                               (((ws[4 + g] >> (8 * i)) & 0xffu) << 16);
+                const half2 v =
+                    as_type<half2>(p | 0x64006400u) - half2(1024.0h);
+                const float2 a_frag(fma(static_cast<float>(v.x), sc, bs),
+                                    fma(static_cast<float>(v.y), sc, bs));
+                #pragma clang loop unroll(full)
+                for (short mt = 0; mt < TM; ++mt) {
+                  omni_qmv_mma_f32(Cg[t][mt], a_frag, b_all[g][i][mt],
+                                   Cg[t][mt]);
+                }
+              }
+            }
+          }
+
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            const device uint4 *wp = reinterpret_cast<const device uint4 *>(
+                wl_u + 8 * t * static_cast<int64_t>(row_bytes) + k);
+            const uint4 w0 = wp[0];
+            const uint4 w1 = wp[1];
+            const uint ws[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+            const int64_t si =
+                8 * t * static_cast<int64_t>(row_scales) + (k / GS);
+            const float sc = static_cast<float>(sl_u[si]);
+            const float bs = static_cast<float>(bl_u[si]);
+            #pragma clang loop unroll(full)
+            for (short g = 0; g < 4; ++g) {
+              #pragma clang loop unroll(full)
+              for (short i = 0; i < 4; ++i) {
+                const uint p = ((ws[g] >> (8 * i)) & 0xffu) |
+                               (((ws[4 + g] >> (8 * i)) & 0xffu) << 16);
+                const half2 v =
+                    as_type<half2>(p | 0x64006400u) - half2(1024.0h);
+                const float2 a_frag(fma(static_cast<float>(v.x), sc, bs),
+                                    fma(static_cast<float>(v.y), sc, bs));
+                #pragma clang loop unroll(full)
+                for (short mt = 0; mt < TM; ++mt) {
+                  omni_qmv_mma_f32(Cu[t][mt], a_frag, b_all[g][i][mt],
+                                   Cu[t][mt]);
+                }
+              }
+            }
+          }
+        }
+
+        constexpr int kTileElems = TN * TM * 4;
+        threadgroup float Ps[(WK - 1) * kTileElems * 32];
+        if (sg_id > 0) {
+          threadgroup float *p = Ps + (sg_id - 1) * kTileElems * 32 + sg_lane;
+          #pragma clang loop unroll(full)
+          for (short t = 0; t < TN; ++t) {
+            #pragma clang loop unroll(full)
+            for (short mt = 0; mt < TM; ++mt) {
+              #pragma clang loop unroll(full)
+              for (short j = 0; j < 2; ++j) {
+                const int base = ((t * TM + mt) * 4 + 2 * j) * 32;
+                p[base] = Cg[t][mt][j];
+                p[base + 32] = Cu[t][mt][j];
+              }
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_id == 0) {
+          for (int s = 0; s < WK - 1; ++s) {
+            const threadgroup float *p = Ps + s * kTileElems * 32 + sg_lane;
+            #pragma clang loop unroll(full)
+            for (short t = 0; t < TN; ++t) {
+              #pragma clang loop unroll(full)
+              for (short mt = 0; mt < TM; ++mt) {
+                #pragma clang loop unroll(full)
+                for (short j = 0; j < 2; ++j) {
+                  const int base = ((t * TM + mt) * 4 + 2 * j) * 32;
+                  Cg[t][mt][j] += p[base];
+                  Cu[t][mt][j] += p[base + 32];
+                }
+              }
+            }
+          }
+          #pragma clang loop unroll(full)
+          for (short mt = 0; mt < TM; ++mt) {
+            #pragma clang loop unroll(full)
+            for (short j = 0; j < 2; ++j) {
+              if (x_rows[mt][j]) {
+                device T *yr = out +
+                    (8 * mt + fn + j) * static_cast<int64_t>(D) + y_col + fm;
+                #pragma clang loop unroll(full)
+                for (short t = 0; t < TN; ++t) {
+                  const float gv =
+                      static_cast<float>(static_cast<T>(Cg[t][mt][j]));
+                  const float uv =
+                      static_cast<float>(static_cast<T>(Cu[t][mt][j]));
+                  const float silu_g = gv / (1.0f + metal::exp(-gv));
+                  yr[8 * t] = static_cast<T>(silu_g * uv);
+                }
+              }
+            }
+          }
+        }
+      )",
+      kDecoderMmaHeader);
   return kernel;
 }
 
@@ -1221,31 +1652,58 @@ const mx::fast::CustomKernelFunction &LmHeadArgmaxMmaStage2Kernel() {
   return kernel;
 }
 
-bool CanUseFusedMmaQmv4Bit(const mx::array &x, const QuantizationConfig &quant,
-                           bool has_scales, bool has_biases, bool has_bias,
-                           int out_rows, int bn_divisor) {
+bool CanUseFusedMmaQmv(const mx::array &x, const QuantizationConfig &quant,
+                       bool has_scales, bool has_biases, bool has_bias,
+                       int out_rows, int bn_divisor, int expected_bits) {
   const int in_cols = x.shape(-1);
   const int row_count = in_cols > 0 ? static_cast<int>(x.size() / in_cols) : 0;
   return UseMetalFusedKernels() &&
          (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
          row_count >= 2 && row_count <= 16 && has_scales && has_biases &&
-         !has_bias && quant.bits == 4 && quant.group_size == 64 &&
+         !has_bias && quant.bits == expected_bits && quant.group_size == 64 &&
          quant.mode == "affine" && (in_cols % 128) == 0 && out_rows >= 16 &&
          (bn_divisor <= 1 || (out_rows % bn_divisor) == 0);
 }
 
+bool CanUseFusedMmaQmv4Bit(const mx::array &x, const QuantizationConfig &quant,
+                           bool has_scales, bool has_biases, bool has_bias,
+                           int out_rows, int bn_divisor) {
+  return CanUseFusedMmaQmv(x, quant, has_scales, has_biases, has_bias, out_rows,
+                           bn_divisor, /*expected_bits=*/4);
+}
+
 bool CanUseSinglePassQmm4Bit(const mx::array &x,
                              const QuantizationConfig &quant, bool has_scales,
-                             bool has_biases, bool has_bias, int out_rows) {
+                             bool has_biases, bool has_bias, int out_rows,
+                             bool splitk_only = true) {
   const int in_cols = x.shape(-1);
   const int row_count = in_cols > 0 ? static_cast<int>(x.size() / in_cols) : 0;
   const int m_tiles_32 = (row_count + 31) / 32;
   const int n_tiles_32 = (out_rows + 31) / 32;
   return UseMetalFusedKernels() &&
          (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
-         row_count >= 32 && (m_tiles_32 * n_tiles_32) <= 256 && has_scales &&
+         row_count >= 32 &&
+         (!splitk_only || (m_tiles_32 * n_tiles_32) <= 256) && has_scales &&
          has_biases && !has_bias && quant.bits == 4 && quant.group_size == 64 &&
          quant.mode == "affine" && (in_cols % 64) == 0 && (out_rows % 64) == 0;
+}
+
+bool CanUsePrefillGateUpSwigluQmm4(const mx::array &x,
+                                   const QuantizationConfig &quant,
+                                   bool has_scales, bool has_biases,
+                                   bool has_bias, int intermediate_dim) {
+  const int in_cols = x.shape(-1);
+  const int row_count = in_cols > 0 ? static_cast<int>(x.size() / in_cols) : 0;
+  return UseMetalFusedKernels() &&
+         (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
+         row_count >= 32 && has_scales && has_biases && !has_bias &&
+         quant.bits == 4 && quant.group_size == 64 && quant.mode == "affine" &&
+         (in_cols % 64) == 0 && (intermediate_dim % 32) == 0;
+}
+
+int PickPrefillQmmTileM(int row_count) {
+  const int m_tiles_32 = (row_count + 31) / 32;
+  return ((m_tiles_32 % 2) == 0 || row_count >= 384) ? 64 : 32;
 }
 
 bool CanUseFusedQmv4Bit(const mx::array &x, const QuantizationConfig &quant,
@@ -1546,6 +2004,24 @@ Qwen3Decoder::Qwen3Decoder(omni_common::Checkpoint &checkpoint,
   fused_qkv_.reserve(config_.num_hidden_layers);
   fused_gate_up_.reserve(config_.num_hidden_layers);
   mx::async_eval({kernel_params_, rope_inv_freq_});
+  constexpr int kFuseEvalChunkLayers = 7;
+  std::vector<mx::array> pending_eval;
+  std::vector<std::string> pending_erase;
+  const auto append_fused_eval = [&](const FusedLinear &fused) {
+    pending_eval.push_back(fused.weight);
+    if (fused.scales.has_value()) {
+      pending_eval.push_back(*fused.scales);
+    } else {
+    }
+    if (fused.biases.has_value()) {
+      pending_eval.push_back(*fused.biases);
+    } else {
+    }
+    if (fused.bias.has_value()) {
+      pending_eval.push_back(*fused.bias);
+    } else {
+    }
+  };
   for (int layer = 0; layer < config_.num_hidden_layers; ++layer) {
     const std::string layer_prefix = Name("layers." + std::to_string(layer));
     const std::vector<std::string> qkv_prefixes = {
@@ -1553,23 +2029,9 @@ Qwen3Decoder::Qwen3Decoder(omni_common::Checkpoint &checkpoint,
         layer_prefix + ".self_attn.v_proj"};
     auto qkv = TryFuseLinear(checkpoint, qkv_prefixes);
     if (qkv.has_value()) {
-      std::vector<mx::array> eval_list = {qkv->weight};
-      if (qkv->scales.has_value()) {
-        eval_list.push_back(*qkv->scales);
-      } else {
-      }
-      if (qkv->biases.has_value()) {
-        eval_list.push_back(*qkv->biases);
-      } else {
-      }
-      if (qkv->bias.has_value()) {
-        eval_list.push_back(*qkv->bias);
-      } else {
-      }
-      mx::eval(eval_list);
-      for (const std::string &item_prefix : qkv_prefixes) {
-        checkpoint.EraseLinear(item_prefix);
-      }
+      append_fused_eval(*qkv);
+      pending_erase.insert(pending_erase.end(), qkv_prefixes.begin(),
+                           qkv_prefixes.end());
     } else {
     }
     fused_qkv_.push_back(std::move(qkv));
@@ -1578,26 +2040,23 @@ Qwen3Decoder::Qwen3Decoder(omni_common::Checkpoint &checkpoint,
         layer_prefix + ".mlp.gate_proj", layer_prefix + ".mlp.up_proj"};
     auto gate_up = TryFuseLinear(checkpoint, gate_up_prefixes);
     if (gate_up.has_value()) {
-      std::vector<mx::array> eval_list = {gate_up->weight};
-      if (gate_up->scales.has_value()) {
-        eval_list.push_back(*gate_up->scales);
-      } else {
-      }
-      if (gate_up->biases.has_value()) {
-        eval_list.push_back(*gate_up->biases);
-      } else {
-      }
-      if (gate_up->bias.has_value()) {
-        eval_list.push_back(*gate_up->bias);
-      } else {
-      }
-      mx::eval(eval_list);
-      for (const std::string &item_prefix : gate_up_prefixes) {
-        checkpoint.EraseLinear(item_prefix);
-      }
+      append_fused_eval(*gate_up);
+      pending_erase.insert(pending_erase.end(), gate_up_prefixes.begin(),
+                           gate_up_prefixes.end());
     } else {
     }
     fused_gate_up_.push_back(std::move(gate_up));
+
+    if (!pending_eval.empty() && (((layer + 1) % kFuseEvalChunkLayers) == 0 ||
+                                  layer + 1 == config_.num_hidden_layers)) {
+      mx::eval(pending_eval);
+      for (const std::string &item_prefix : pending_erase) {
+        checkpoint.EraseLinear(item_prefix);
+      }
+      pending_eval.clear();
+      pending_erase.clear();
+    } else {
+    }
   }
 }
 
@@ -1767,39 +2226,37 @@ mx::array Qwen3Decoder::AttentionOutputAndMlp(const mx::array &x,
                                               const mx::array &attended,
                                               int layer,
                                               const std::string &prefix) const {
-  const mx::array attn_flat = mx::reshape(mx::transpose(attended, {0, 2, 1, 3}),
-                                          {x.shape(0), x.shape(1), -1});
   const std::string o_proj_prefix = prefix + ".self_attn.o_proj";
   const mx::array &o_weight = checkpoint_.Weight(o_proj_prefix + ".weight");
-  const bool use_fused_o_add =
-      !config_.projection_dtype.has_value() && x.dtype() == attn_flat.dtype() &&
-      CanUseFusedQmv4Bit(attn_flat, checkpoint_.Quantization(o_proj_prefix),
-                         checkpoint_.Has(o_proj_prefix + ".scales"),
-                         checkpoint_.Has(o_proj_prefix + ".biases"),
-                         checkpoint_.Has(o_proj_prefix + ".bias"),
-                         o_weight.shape(0), /*k_divisor=*/1024);
+  const int o_rows = o_weight.shape(0);
+  const int row_count = x.shape(0) * x.shape(1);
+  const QuantizationConfig o_quant = checkpoint_.Quantization(o_proj_prefix);
+  const bool o_has_scales = checkpoint_.Has(o_proj_prefix + ".scales");
+  const bool o_has_biases = checkpoint_.Has(o_proj_prefix + ".biases");
+  const bool o_has_bias = checkpoint_.Has(o_proj_prefix + ".bias");
+
   mx::array hidden = x;
   mx::array mlp_input = x;
+  const mx::array attn_flat = mx::reshape(mx::transpose(attended, {0, 2, 1, 3}),
+                                          {x.shape(0), x.shape(1), -1});
+  const bool use_fused_o_add =
+      !config_.projection_dtype.has_value() && x.dtype() == attn_flat.dtype() &&
+      CanUseFusedQmv4Bit(attn_flat, o_quant, o_has_scales, o_has_biases,
+                         o_has_bias, o_rows, /*k_divisor=*/1024);
   if (use_fused_o_add) {
-    const int out_rows = o_weight.shape(0);
     hidden = FusedQmvAdd4BitKernel()(
         {attn_flat, o_weight, checkpoint_.Weight(o_proj_prefix + ".scales"),
          checkpoint_.Weight(o_proj_prefix + ".biases"), x},
-        {x.shape()}, {x.dtype()}, {32, out_rows / 2, 1}, {32, 4, 1},
+        {x.shape()}, {x.dtype()}, {32, o_rows / 2, 1}, {32, 4, 1},
         {{"T", x.dtype()}, {"K", attn_flat.shape(-1)}}, std::nullopt, false,
         {})[0];
     mlp_input = ProjectionInput(hidden, prefix + ".post_attention_layernorm");
   } else {
-    const int o_rows = o_weight.shape(0);
-    const int row_count = x.shape(0) * x.shape(1);
     mx::array projected_attn = attn_flat;
     if (!config_.projection_dtype.has_value() &&
-        CanUseSinglePassQmm4Bit(
-            attn_flat, checkpoint_.Quantization(o_proj_prefix),
-            checkpoint_.Has(o_proj_prefix + ".scales"),
-            checkpoint_.Has(o_proj_prefix + ".biases"),
-            checkpoint_.Has(o_proj_prefix + ".bias"), o_rows)) {
-      const int bm = row_count >= 384 ? 64 : 32;
+        CanUseSinglePassQmm4Bit(attn_flat, o_quant, o_has_scales, o_has_biases,
+                                o_has_bias, o_rows)) {
+      const int bm = PickPrefillQmmTileM(row_count);
       const int bn = 64;
       const int grid_x = (o_rows / bn) * 32;
       const int grid_y = ((row_count + bm - 1) / bm) * 4;
@@ -1853,13 +2310,37 @@ mx::array Qwen3Decoder::AttentionOutputAndMlp(const mx::array &x,
                    mlp_input, gu.quantization, gu.scales.has_value(),
                    gu.biases.has_value(), gu.bias.has_value(), intermediate_dim,
                    /*bn_divisor=*/16)) {
-      const int row_count = mlp_input.shape(0) * mlp_input.shape(1);
       const int tm = row_count > 8 ? 2 : 1;
       activated = FusedGateUpSwigluMma4BitKernel()(
           {mlp_input, gu.weight, *gu.scales, *gu.biases},
           {{mlp_input.shape(0), mlp_input.shape(1), intermediate_dim}},
           {mlp_input.dtype()}, {(intermediate_dim / 16) * 32, 4, 1}, {32, 4, 1},
           {{"T", mlp_input.dtype()}, {"BN", 16}, {"TM", tm}}, std::nullopt,
+          false, {})[0];
+    } else if (CanUseFusedMmaQmv(mlp_input, gu.quantization,
+                                 gu.scales.has_value(), gu.biases.has_value(),
+                                 gu.bias.has_value(), intermediate_dim,
+                                 /*bn_divisor=*/16, /*expected_bits=*/8)) {
+      const int tm = row_count > 8 ? 2 : 1;
+      activated = FusedGateUpSwigluMma8BitKernel()(
+          {mlp_input, gu.weight, *gu.scales, *gu.biases},
+          {{mlp_input.shape(0), mlp_input.shape(1), intermediate_dim}},
+          {mlp_input.dtype()}, {(intermediate_dim / 16) * 32, 4, 1}, {32, 4, 1},
+          {{"T", mlp_input.dtype()}, {"BN", 16}, {"TM", tm}}, std::nullopt,
+          false, {})[0];
+    } else if (CanUsePrefillGateUpSwigluQmm4(
+                   mlp_input, gu.quantization, gu.scales.has_value(),
+                   gu.biases.has_value(), gu.bias.has_value(),
+                   intermediate_dim)) {
+      const int bm = PickPrefillQmmTileM(row_count);
+      const int bn = 32;
+      const int grid_x = (intermediate_dim / bn) * 32;
+      const int grid_y = ((row_count + bm - 1) / bm) * 4;
+      activated = PrefillGateUpSwigluQmm4Kernel()(
+          {mlp_input, gu.weight, *gu.scales, *gu.biases},
+          {{mlp_input.shape(0), mlp_input.shape(1), intermediate_dim}},
+          {mlp_input.dtype()}, {grid_x, grid_y, 1}, {32, 4, 1},
+          {{"T", mlp_input.dtype()}, {"BM", bm}, {"BN", bn}}, std::nullopt,
           false, {})[0];
     } else {
       const mx::array gate_up = ProjectFused(mlp_input, gu);
@@ -1914,7 +2395,6 @@ mx::array Qwen3Decoder::AttentionOutputAndMlp(const mx::array &x,
                  checkpoint_.Has(down_proj_prefix + ".bias"),
                  down_weight.shape(0))) {
     const int out_rows = down_weight.shape(0);
-    const int row_count = hidden.shape(0) * hidden.shape(1);
     const int bm = row_count >= 384 ? 64 : 32;
     const int bn = row_count >= 96 ? 64 : 32;
     const int grid_x = (out_rows / bn) * 32;
@@ -1969,7 +2449,28 @@ mx::array Qwen3Decoder::Layer(
            {"H_kv", config_.num_key_value_heads}},
           std::nullopt, false, {});
     } else {
-      const mx::array qkv = ProjectFused(normed, fused_qkv);
+      const int qkv_rows = fused_qkv.weight.shape(0);
+      mx::array qkv = normed;
+      if (CanUseSinglePassQmm4Bit(normed, fused_qkv.quantization,
+                                  fused_qkv.scales.has_value(),
+                                  fused_qkv.biases.has_value(),
+                                  fused_qkv.bias.has_value(), qkv_rows,
+                                  /*splitk_only=*/false)) {
+        const int row_count = batch_size * seq_len;
+        const int bm = PickPrefillQmmTileM(row_count);
+        const int bn = 64;
+        const int grid_x = (qkv_rows / bn) * 32;
+        const int grid_y = ((row_count + bm - 1) / bm) * 4;
+        qkv = SinglePassQmm4OptResKernel()(
+            {normed, fused_qkv.weight, *fused_qkv.scales, *fused_qkv.biases,
+             normed},
+            {{batch_size, seq_len, qkv_rows}}, {normed.dtype()},
+            {grid_x, grid_y, 1}, {32, 4, 1},
+            {{"T", normed.dtype()}, {"BM", bm}, {"BN", bn}, {"HAS_RES", false}},
+            std::nullopt, false, {})[0];
+      } else {
+        qkv = ProjectFused(normed, fused_qkv);
+      }
       qkv_heads = FusedQkvNormRopeKernel()(
           {qkv, checkpoint_.Weight(prefix + ".self_attn.q_norm.weight"),
            checkpoint_.Weight(prefix + ".self_attn.k_norm.weight"),
@@ -2266,7 +2767,28 @@ mx::array Qwen3Decoder::BatchLayer(const mx::array &x, int layer,
            {"H_kv", config_.num_key_value_heads}},
           std::nullopt, false, {});
     } else {
-      const mx::array qkv = ProjectFused(normed, fused_qkv);
+      const int qkv_rows = fused_qkv.weight.shape(0);
+      mx::array qkv = normed;
+      if (CanUseSinglePassQmm4Bit(normed, fused_qkv.quantization,
+                                  fused_qkv.scales.has_value(),
+                                  fused_qkv.biases.has_value(),
+                                  fused_qkv.bias.has_value(), qkv_rows,
+                                  /*splitk_only=*/false)) {
+        const int row_count = batch_size * seq_len;
+        const int bm = PickPrefillQmmTileM(row_count);
+        const int bn = 64;
+        const int grid_x = (qkv_rows / bn) * 32;
+        const int grid_y = ((row_count + bm - 1) / bm) * 4;
+        qkv = SinglePassQmm4OptResKernel()(
+            {normed, fused_qkv.weight, *fused_qkv.scales, *fused_qkv.biases,
+             normed},
+            {{batch_size, seq_len, qkv_rows}}, {normed.dtype()},
+            {grid_x, grid_y, 1}, {32, 4, 1},
+            {{"T", normed.dtype()}, {"BM", bm}, {"BN", bn}, {"HAS_RES", false}},
+            std::nullopt, false, {})[0];
+      } else {
+        qkv = ProjectFused(normed, fused_qkv);
+      }
       qkv_heads = FusedQkvNormRopeKernel()(
           {qkv, checkpoint_.Weight(prefix + ".self_attn.q_norm.weight"),
            checkpoint_.Weight(prefix + ".self_attn.k_norm.weight"), offsets,

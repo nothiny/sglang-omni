@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "common/audio.h"
 #include "common/audio_chunks.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <numeric>
@@ -209,6 +211,34 @@ void TestInvalidCounts() {
   }
 }
 
+void TestComputeLogMelCpuParity() {
+  std::vector<float> samples(40000);
+  for (size_t i = 0; i < samples.size(); ++i) {
+    const float t = static_cast<float>(i) / 16000.0f;
+    samples[i] = 0.45f * std::sin(2.0f * 3.14159265f * 440.0f * t) +
+                 0.25f * std::cos(2.0f * 3.14159265f * 1320.0f * t) +
+                 0.10f * std::sin(2.0f * 3.14159265f * 3100.0f * t);
+  }
+  for (const omni_common::FinalStftFrame mode :
+       {omni_common::FinalStftFrame::kDropped,
+        omni_common::FinalStftFrame::kKept}) {
+    const mlx::core::array ref =
+        mlx::core::contiguous(omni_common::LogMel(samples, mode));
+    mlx::core::eval(ref);
+    const omni_common::LogMelBuffer cpu =
+        omni_common::ComputeLogMelCpu(samples.data(), samples.size(), mode);
+    Require(ref.shape(0) == omni_common::kMelBinCount, "unexpected mel bins");
+    Require(ref.shape(1) == cpu.frame_count, "CPU LogMel frame count mismatch");
+    const float *ref_ptr = ref.data<float>();
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < cpu.data.size(); ++i) {
+      max_diff = std::max(max_diff, std::fabs(ref_ptr[i] - cpu.data[i]));
+    }
+    Require(max_diff < 2e-4f,
+            "CPU LogMel max_diff too large: " + std::to_string(max_diff));
+  }
+}
+
 } // namespace
 
 int main() {
@@ -220,6 +250,7 @@ int main() {
     TestFlatAudio();
     TestMinimumTail();
     TestInvalidCounts();
+    TestComputeLogMelCpuParity();
     std::cout << "audio chunk tests passed\n";
     return 0;
   } catch (const std::exception &error) {
