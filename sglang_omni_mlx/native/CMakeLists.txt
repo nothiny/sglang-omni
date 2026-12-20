@@ -209,8 +209,15 @@ install(TARGETS haru_server haru_session_probe RUNTIME DESTINATION bin)
 add_library(swift_port STATIC src/common/swift_port.cpp)
 target_include_directories(swift_port PUBLIC src)
 target_link_libraries(swift_port PUBLIC mlx)
-add_library(whisper_asr STATIC src/whisper/whisper_model.cpp src/whisper/whisper_transcriber.cpp)
-target_link_libraries(whisper_asr PUBLIC common swift_port)
+add_library(whisper_asr STATIC
+  src/whisper/whisper_ane_encoder.mm
+  src/whisper/whisper_kernels.cpp
+  src/whisper/whisper_model.cpp
+  src/whisper/whisper_transcriber.cpp)
+set_source_files_properties(src/whisper/whisper_ane_encoder.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+target_link_libraries(whisper_asr PUBLIC common swift_port
+  PRIVATE "-framework CoreML" "-framework Foundation")
 # Note (khazic): CPU float math rounds each operation, as Swift does: no fused multiply-add.
 target_compile_options(swift_port PRIVATE -Wall -Wextra -ffp-contract=off)
 target_compile_options(whisper_asr PRIVATE -Wall -Wextra -ffp-contract=off)
@@ -549,6 +556,12 @@ add_executable(dflash_draft_test EXCLUDE_FROM_ALL tests/dflash_draft_test.cpp)
 target_link_libraries(dflash_draft_test PRIVATE common)
 target_compile_options(dflash_draft_test PRIVATE -Wall -Wextra)
 set_target_properties(dflash_draft_test PROPERTIES
+  BUILD_RPATH "${MLX_LIBRARY_DIRS};@loader_path")
+
+add_executable(whisper_kernels_test EXCLUDE_FROM_ALL tests/whisper_kernels_test.cpp)
+target_link_libraries(whisper_kernels_test PRIVATE whisper_asr)
+target_compile_options(whisper_kernels_test PRIVATE -Wall -Wextra)
+set_target_properties(whisper_kernels_test PROPERTIES
   BUILD_RPATH "${MLX_LIBRARY_DIRS};@loader_path")
 
 # The reference cache the voice-cloning models share; no checkpoint, run by

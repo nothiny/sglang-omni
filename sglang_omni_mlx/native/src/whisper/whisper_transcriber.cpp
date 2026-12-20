@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 
 #include "common/generation.h"
@@ -97,23 +98,28 @@ std::string CleanUpTokenizationSpaces(std::string text) {
   return text;
 }
 
-// -1e9 at the given ids, 0 elsewhere; absent when no id is in range.
-std::optional<mx::array> SuppressionMask(const std::vector<int> &token_ids,
-                                         int vocabulary_size) {
-  std::vector<float> mask(vocabulary_size, 0.0f);
-  bool suppresses = false;
+void ApplySuppressedIds(std::vector<float> &mask,
+                        const std::vector<int> &token_ids) {
+  const int vocabulary_size = static_cast<int>(mask.size());
   for (const int id : token_ids) {
     if (id >= 0 && id < vocabulary_size) {
-      mask[id] = kSuppressedLogit;
-      suppresses = true;
+      mask[id] += kSuppressedLogit;
     } else {
     }
   }
-  if (!suppresses) {
-    return std::nullopt;
+}
+
+std::vector<float> CopyWindowSamples(const std::vector<float> &samples,
+                                     size_t window_index) {
+  std::vector<float> window_samples(kWindowSampleCount, 0.0f);
+  const size_t start = window_index * kWindowSampleCount;
+  if (start < samples.size()) {
+    const size_t end = std::min(start + kWindowSampleCount, samples.size());
+    std::copy(samples.begin() + start, samples.begin() + end,
+              window_samples.begin());
   } else {
-    return mx::array(mask.data(), {vocabulary_size}, mx::float32);
   }
+  return window_samples;
 }
 
 } // namespace
@@ -122,7 +128,8 @@ WhisperTranscriber::WhisperTranscriber(
     const std::filesystem::path &model_directory,
     const std::filesystem::path &draft_directory, int draft_steps)
     : model_(model_directory), draft_steps_(draft_steps),
-      tokenizer_(model_directory) {
+      tokenizer_(model_directory), begin_mask_(mx::zeros({1}, mx::float32)),
+      step_mask_(mx::zeros({1}, mx::float32)) {
   if (!draft_directory.empty()) {
     draft_.emplace(draft_directory, model_);
   } else {
@@ -191,16 +198,19 @@ WhisperTranscriber::WhisperTranscriber(
   }
 
   const int vocabulary_size = model_.config().vocabulary_size;
-  begin_suppression_ =
-      SuppressionMask(generation.value("begin_suppress_tokens",
-                                       std::vector<int>{end_of_text_id_}),
-                      vocabulary_size);
-  step_suppression_ = SuppressionMask(
-      generation.value("suppress_tokens", std::vector<int>{}), vocabulary_size);
-  std::vector<int> timestamp_ids;
-  for (int id = timestamp_begin_id_; id < vocabulary_size; ++id)
-    timestamp_ids.push_back(id);
-  timestamp_suppression_ = SuppressionMask(timestamp_ids, vocabulary_size);
+  std::vector<float> step_values(vocabulary_size, 0.0f);
+  ApplySuppressedIds(step_values,
+                     generation.value("suppress_tokens", std::vector<int>{}));
+  for (int id = timestamp_begin_id_; id < vocabulary_size; ++id) {
+    step_values[id] += kSuppressedLogit;
+  }
+  std::vector<float> begin_values = step_values;
+  ApplySuppressedIds(begin_values,
+                     generation.value("begin_suppress_tokens",
+                                      std::vector<int>{end_of_text_id_}));
+  step_mask_ = mx::array(step_values.data(), {vocabulary_size}, mx::float32);
+  begin_mask_ = mx::array(begin_values.data(), {vocabulary_size}, mx::float32);
+  mx::eval({step_mask_, begin_mask_});
 }
 
 std::optional<std::string>
@@ -238,20 +248,8 @@ mx::array WhisperTranscriber::NextToken(mx::array logits, bool first_step,
                                         float temperature) const {
   // Note (Jiaxin Deng): the float16 decoder's logits are suppressed and
   // ranked in float32, as the reference Whisper decoder does.
-  logits = mx::astype(logits, mx::float32);
-  if (first_step && begin_suppression_.has_value()) {
-    logits = mx::add(logits, mx::astype(*begin_suppression_, logits.dtype()));
-  } else {
-  }
-  if (step_suppression_.has_value()) {
-    logits = mx::add(logits, mx::astype(*step_suppression_, logits.dtype()));
-  } else {
-  }
-  if (timestamp_suppression_.has_value()) {
-    logits =
-        mx::add(logits, mx::astype(*timestamp_suppression_, logits.dtype()));
-  } else {
-  }
+  logits = mx::add(mx::astype(logits, mx::float32),
+                   first_step ? begin_mask_ : step_mask_);
   if (temperature <= 0.0f) {
     return mx::argmax(logits, -1);
   } else {
@@ -271,10 +269,19 @@ WhisperTranscriber::TranscribeWindows(const mx::array &encoder_states,
   const mx::array prompt = mx::broadcast_to(
       mx::array(prompt_ids.data(), {1, prompt_length}, mx::int32),
       {window_count, prompt_length});
-  mx::array tokens = NextToken(
-      model_.Decode(prompt, 0, encoder_states, caches, 1), true, temperature);
+  const bool use_draft = draft_.has_value() && temperature <= 0.0f;
+  // Both plain M = 1 decoding and speculative M = 2..16 verification run on
+  // INT8 Cross-KV (halving memory bandwidth and cache footprint).
+  const bool quantize_target_cross_kv = true;
+  mx::array tokens =
+      temperature <= 0.0f
+          ? model_.DecodeTokens(prompt, 0, encoder_states, caches, 1,
+                                begin_mask_, quantize_target_cross_kv)
+          : NextToken(model_.Decode(prompt, 0, encoder_states, caches, 1,
+                                    quantize_target_cross_kv),
+                      true, temperature);
   mx::async_eval({tokens});
-  if (draft_.has_value() && temperature <= 0.0f) {
+  if (use_draft) {
     return {DecodeWithDraft(encoder_states, prompt, tokens, caches,
                             max_new_tokens, cancel)};
   } else {
@@ -302,10 +309,15 @@ WhisperTranscriber::TranscribeWindows(const mx::array &encoder_states,
     // Note (khazic): queue the next step before reading this token, so the GPU
     // decodes while the end of text is checked.
     if (step + 1 < max_new_tokens) {
-      tokens = NextToken(model_.Decode(mx::reshape(current, {batch, 1}),
-                                       prompt_length + step, encoder_states,
-                                       caches, 1),
-                         false, temperature);
+      const mx::array step_input = mx::reshape(current, {batch, 1});
+      tokens = temperature <= 0.0f
+                   ? model_.DecodeTokens(step_input, prompt_length + step,
+                                         encoder_states, caches, 1, step_mask_,
+                                         quantize_target_cross_kv)
+                   : NextToken(model_.Decode(step_input, prompt_length + step,
+                                             encoder_states, caches, 1,
+                                             quantize_target_cross_kv),
+                               false, temperature);
       mx::async_eval({tokens});
     } else {
     }
@@ -346,9 +358,9 @@ WhisperTranscriber::WindowResult WhisperTranscriber::DecodeWithDraft(
     int max_new_tokens, const std::atomic<bool> &cancel) const {
   std::vector<DecoderLayerCache> draft_caches(
       draft_->config().text_layer_count);
-  // Note (XXXXRT666): only the draft's caches of the prompt are used; they are
-  // evaluated with the first round's proposals.
-  draft_->Decode(prompt, 0, encoder_states, draft_caches, 1);
+  // Skip the 51,866-row output head during draft prompt prefill.
+  draft_->Decode(prompt, 0, encoder_states, draft_caches, /*logit_count=*/0,
+                 /*quantize_cross_kv=*/true);
   WindowResult result;
   std::vector<int> generated_ids;
   // Positions the target's caches hold: the prompt, then the output before
@@ -379,28 +391,39 @@ WhisperTranscriber::WindowResult WhisperTranscriber::DecodeWithDraft(
     // so a round reads back only the target's verdict.
     std::vector<mx::array> block = {mx::array({static_cast<uint32_t>(anchor)})};
     if (proposal_count > 0) {
-      int draft_position = position - static_cast<int>(undrafted_ids.size());
-      for (const int token_id : undrafted_ids) {
-        draft_->Decode(mx::array(&token_id, {1, 1}, mx::int32), draft_position,
-                       encoder_states, draft_caches, 1);
-        ++draft_position;
+      const int draft_position =
+          position - static_cast<int>(undrafted_ids.size());
+      int next_proposal = 0;
+      if (!undrafted_ids.empty()) {
+        // Batch catch-up tokens and anchor into one forward pass, avoiding an
+        // extra draft pass and output head evaluation on fully accepted rounds.
+        std::vector<int32_t> batch_tokens(undrafted_ids.begin(),
+                                          undrafted_ids.end());
+        batch_tokens.push_back(anchor);
+        undrafted_ids.clear();
+        const mx::array catchup_input(
+            batch_tokens.data(), {1, static_cast<int>(batch_tokens.size())},
+            mx::int32);
+        block.push_back(draft_->DecodeTokens(catchup_input, draft_position,
+                                             encoder_states, draft_caches, 1,
+                                             step_mask_,
+                                             /*quantize_cross_kv=*/true));
+        next_proposal = 1;
+      } else {
       }
-      undrafted_ids.clear();
-      for (int i = 0; i < proposal_count; ++i) {
-        block.push_back(NextToken(
-            draft_->Decode(mx::reshape(block.back(), {1, 1}), position + i,
-                           encoder_states, draft_caches, 1),
-            false, 0.0f));
+      for (int i = next_proposal; i < proposal_count; ++i) {
+        block.push_back(draft_->DecodeTokens(
+            mx::reshape(block.back(), {1, 1}), position + i, encoder_states,
+            draft_caches, 1, step_mask_, /*quantize_cross_kv=*/true));
       }
     } else {
       undrafted_ids.push_back(anchor);
     }
     const int block_length = proposal_count + 1;
     const mx::array block_ids = mx::concatenate(block);
-    const mx::array predictions =
-        NextToken(model_.Decode(mx::reshape(block_ids, {1, block_length}),
-                                position, encoder_states, caches, block_length),
-                  false, 0.0f);
+    const mx::array predictions = model_.DecodeTokens(
+        mx::reshape(block_ids, {1, block_length}), position, encoder_states,
+        caches, block_length, step_mask_, /*quantize_cross_kv=*/true);
     mx::eval({block_ids, predictions});
     const uint32_t *block_values = block_ids.data<uint32_t>();
     const uint32_t *predicted_ids = predictions.data<uint32_t>();
@@ -475,6 +498,77 @@ WhisperTranscriber::Transcribe(const std::vector<float> &samples,
   // decoded on its own.
   const size_t window_count = std::max<size_t>(
       1, (samples.size() + kWindowSampleCount - 1) / kWindowSampleCount);
+
+  const auto append_windows = [&](const std::vector<WindowResult> &windows) {
+    for (const WindowResult &window : windows) {
+      const std::string text = swift_port::TrimWhitespace(window.text, true);
+      if (!text.empty()) {
+        result.text += (result.text.empty() ? "" : " ") + text;
+      } else {
+      }
+      if (window_count > 1) {
+        result.window_texts.push_back(text);
+      } else {
+      }
+      result.generated_token_count += window.generated_token_count;
+      result.draft_statistics += window.draft_statistics;
+      if (window.reached_token_limit) {
+        result.finish_reason = omni_common::FinishReason::kLength;
+      } else {
+      }
+    }
+  };
+
+  // When the CoreML ANE encoder is active on multi-window audio, encode window
+  // w + 1 on ANE in a background thread (pure CPU mel + ANE, zero MLX calls)
+  // while the Metal GPU decodes window w concurrently.
+  if (model_.HasAneEncoder() && window_count > 1) {
+    auto launch_ane = [&](size_t window_index) {
+      std::vector<float> window_samples =
+          CopyWindowSamples(samples, window_index);
+      return std::async(std::launch::async,
+                        [this, padded = std::move(window_samples)]() {
+                          return model_.EncodeWindowAneBuffer(padded);
+                        });
+    };
+    std::future<std::optional<WhisperAneEncodedBuffer>> current_future =
+        launch_ane(0);
+    for (size_t window = 0; window < window_count; ++window) {
+      if (cancel.load()) {
+        if (current_future.valid()) {
+          current_future.wait();
+        } else {
+        }
+        throw omni_common::GenerationCancelled();
+      } else {
+      }
+      const std::optional<WhisperAneEncodedBuffer> encoded =
+          current_future.get();
+      if (!encoded.has_value()) {
+        throw std::runtime_error("Whisper ANE encoder failed during pipeline");
+      } else {
+      }
+      const mx::array encoder_states = WhisperModel::AneBufferToArray(*encoded);
+      if (window + 1 < window_count) {
+        current_future = launch_ane(window + 1);
+      } else {
+      }
+      try {
+        append_windows(TranscribeWindows(encoder_states, prompt_ids,
+                                         max_new_tokens, options.temperature,
+                                         cancel));
+      } catch (...) {
+        if (current_future.valid()) {
+          current_future.wait();
+        } else {
+        }
+        throw;
+      }
+    }
+    return result;
+  } else {
+  }
+
   // Note (XXXXRT666): up to kBatchWindows windows decode together, so a step
   // costs about what one window's does; draft verification has per-window
   // cache positions, so the draft decodes one window at a time.
@@ -509,26 +603,8 @@ WhisperTranscriber::Transcribe(const std::vector<float> &samples,
       throw omni_common::GenerationCancelled();
     } else {
     }
-    const std::vector<WindowResult> windows =
-        TranscribeWindows(encoder_states, prompt_ids, max_new_tokens,
-                          options.temperature, cancel);
-    for (const WindowResult &window : windows) {
-      const std::string text = swift_port::TrimWhitespace(window.text, true);
-      if (!text.empty()) {
-        result.text += (result.text.empty() ? "" : " ") + text;
-      } else {
-      }
-      if (window_count > 1) {
-        result.window_texts.push_back(text);
-      } else {
-      }
-      result.generated_token_count += window.generated_token_count;
-      result.draft_statistics += window.draft_statistics;
-      if (window.reached_token_limit) {
-        result.finish_reason = omni_common::FinishReason::kLength;
-      } else {
-      }
-    }
+    append_windows(TranscribeWindows(encoder_states, prompt_ids, max_new_tokens,
+                                     options.temperature, cancel));
     first_window += batch_size;
   }
   return result;

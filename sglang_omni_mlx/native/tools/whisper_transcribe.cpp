@@ -22,6 +22,7 @@
 #include "common/generation.h"
 #include "common/layers.h"
 #include "nlohmann/json.hpp"
+#include "whisper/whisper_ane_encoder.h"
 #include "whisper/whisper_transcriber.h"
 
 int main(int argc, char **argv) {
@@ -42,6 +43,10 @@ int main(int argc, char **argv) {
     };
     if (argument == "--full-precision") {
       omni_common::SetLoadTimeQuantization(false);
+    } else if (argument == "--ane-audio-encoder") {
+      whisper::SetAneAudioEncoderEnabled(true);
+    } else if (argument == "--no-ane-audio-encoder") {
+      whisper::SetAneAudioEncoderEnabled(false);
     } else if (argument == "--model-path") {
       model_path = value();
     } else if (argument == "--draft-model-path") {

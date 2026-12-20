@@ -92,11 +92,10 @@ private:
   std::optional<int> transcribe_id_;
   std::map<std::string, int> language_ids_;
   std::set<int> special_token_ids_;
-  // Additive logit masks, each absent when it suppresses nothing: the first
-  // step's, every step's, and the timestamps'.
-  std::optional<mlx::core::array> begin_suppression_;
-  std::optional<mlx::core::array> step_suppression_;
-  std::optional<mlx::core::array> timestamp_suppression_;
+  // Pre-merged float32 [vocabulary] additive masks: step_mask_ combines
+  // suppress_tokens + timestamps; begin_mask_ also adds begin_suppress_tokens.
+  mlx::core::array begin_mask_;
+  mlx::core::array step_mask_;
 };
 
 } // namespace whisper

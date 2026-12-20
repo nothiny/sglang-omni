@@ -309,8 +309,9 @@ const std::vector<float> &WindowedDftBasis() {
   return basis;
 }
 
-LogMelBuffer ComputeLogMelCpu(const float *samples, size_t sample_count,
-                              FinalStftFrame final_frame) {
+LogMelBuffer ComputeLogMelCpuForBins(const float *samples, size_t sample_count,
+                                     FinalStftFrame final_frame,
+                                     int mel_bin_count) {
   const size_t min_count = std::max<size_t>(sample_count, kFftSize);
   constexpr size_t padding = kFftSize / 2;
   std::vector<float> padded(min_count + 2 * padding, 0.0f);
@@ -326,9 +327,9 @@ LogMelBuffer ComputeLogMelCpu(const float *samples, size_t sample_count,
                               : raw_frame_count;
   constexpr int freq_bins = kFftSize / 2 + 1;
   constexpr int dft_cols = freq_bins * 2;
-  const std::vector<float> &filters = MelFilterBank();
+  const std::vector<float> &filters = MelFilterBank(mel_bin_count);
   std::vector<float> power(static_cast<size_t>(frame_count) * freq_bins, 0.0f);
-  std::vector<float> mel_power(static_cast<size_t>(frame_count) * kMelBinCount,
+  std::vector<float> mel_power(static_cast<size_t>(frame_count) * mel_bin_count,
                                0.0f);
 #ifdef __APPLE__
   // Windowed real-to-complex length-400 STFT + mel projection via two AMX
@@ -354,9 +355,9 @@ LogMelBuffer ComputeLogMelCpu(const float *samples, size_t sample_count,
     }
   }
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, frame_count,
-              kMelBinCount, freq_bins, 1.0f, power.data(), freq_bins,
-              filters.data(), kMelBinCount, 0.0f, mel_power.data(),
-              kMelBinCount);
+              mel_bin_count, freq_bins, 1.0f, power.data(), freq_bins,
+              filters.data(), mel_bin_count, 0.0f, mel_power.data(),
+              mel_bin_count);
 #else
   const std::vector<float> &window = PeriodicHannWindow();
   const float two_pi_over_n =
@@ -379,12 +380,12 @@ LogMelBuffer ComputeLogMelCpu(const float *samples, size_t sample_count,
   }
   for (int t = 0; t < frame_count; ++t) {
     const float *p_row = power.data() + static_cast<size_t>(t) * freq_bins;
-    float *m_row = mel_power.data() + static_cast<size_t>(t) * kMelBinCount;
+    float *m_row = mel_power.data() + static_cast<size_t>(t) * mel_bin_count;
     for (int f = 0; f < freq_bins; ++f) {
       const float pv = p_row[f];
       const float *w_row =
-          filters.data() + static_cast<size_t>(f) * kMelBinCount;
-      for (int m = 0; m < kMelBinCount; ++m) {
+          filters.data() + static_cast<size_t>(f) * mel_bin_count;
+      for (int m = 0; m < mel_bin_count; ++m) {
         m_row[m] += pv * w_row[m];
       }
     }
@@ -401,16 +402,36 @@ LogMelBuffer ComputeLogMelCpu(const float *samples, size_t sample_count,
   const float floor_val = max_log - kLogMelDynamicRange;
   LogMelBuffer result;
   result.frame_count = frame_count;
-  result.data.resize(static_cast<size_t>(kMelBinCount) * frame_count);
+  result.data.resize(static_cast<size_t>(mel_bin_count) * frame_count);
   for (int t = 0; t < frame_count; ++t) {
-    const float *src = mel_power.data() + static_cast<size_t>(t) * kMelBinCount;
-    for (int m = 0; m < kMelBinCount; ++m) {
+    const float *src =
+        mel_power.data() + static_cast<size_t>(t) * mel_bin_count;
+    for (int m = 0; m < mel_bin_count; ++m) {
       const float clamped = std::max(src[m], floor_val);
       result.data[static_cast<size_t>(m) * frame_count + t] =
           (clamped + 4.0f) * 0.25f;
     }
   }
   return result;
+}
+
+LogMelBuffer ComputeLogMelCpu(const float *samples, size_t sample_count,
+                              FinalStftFrame final_frame) {
+  return ComputeLogMelCpuForBins(samples, sample_count, final_frame,
+                                 kMelBinCount);
+}
+
+LogMelBuffer ComputeWhisperWindowFeaturesCpu(const float *samples,
+                                             int sample_count,
+                                             int mel_bin_count) {
+  std::vector<float> window_samples(kWhisperWindowSampleCount, 0.0f);
+  const int copy_count = std::min(sample_count, kWhisperWindowSampleCount);
+  if (copy_count > 0 && samples != nullptr) {
+    std::copy(samples, samples + copy_count, window_samples.begin());
+  } else {
+  }
+  return ComputeLogMelCpuForBins(window_samples.data(), window_samples.size(),
+                                 FinalStftFrame::kDropped, mel_bin_count);
 }
 
 mx::array WhisperWindowFeatures(const float *samples, int sample_count,

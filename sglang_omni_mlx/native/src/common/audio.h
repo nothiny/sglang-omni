@@ -42,7 +42,7 @@ enum class FinalStftFrame { kDropped, kKept };
 mlx::core::array LogMel(const std::vector<float> &samples,
                         FinalStftFrame final_frame);
 
-// Pure-CPU log-mel buffer [kMelBinCount, frame_count] computed without touching
+// Pure-CPU log-mel buffer [mel_bins, frame_count] computed without touching
 // MLX state, safe to run on a background thread while the GPU encodes/decodes.
 struct LogMelBuffer {
   std::vector<float> data;
@@ -50,6 +50,11 @@ struct LogMelBuffer {
 };
 LogMelBuffer ComputeLogMelCpu(const float *samples, size_t sample_count,
                               FinalStftFrame final_frame);
+// Pure-CPU Whisper 30 s window log-mel [mel_bin_count, 3000], zero-padded to
+// kWhisperWindowSampleCount before the dynamic-range floor, safe off-GPU.
+LogMelBuffer ComputeWhisperWindowFeaturesCpu(const float *samples,
+                                             int sample_count,
+                                             int mel_bin_count);
 
 // Whisper's fixed 30 s encoder window.
 inline constexpr int kWhisperWindowSampleCount = 30 * kSampleRate;
