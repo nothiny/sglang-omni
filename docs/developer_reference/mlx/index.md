@@ -4,6 +4,7 @@
 :hidden:
 
 long_audio
+apple_silicon_asr_optimizations
 ```
 
 Rules for Apple Silicon work. They write down what the native runtime PRs under
@@ -140,6 +141,7 @@ Under adaptive drafting, the draft counts cover speculative rounds only; plain p
 - Mac CI checks neither outputs nor speed. Report total time, realtime
   factor, peak memory and load time against the reference, with the device
   stated.
+- See [Apple Silicon ASR optimizations](apple_silicon_asr_optimizations.md) for the Qwen3-ASR and Whisper-large-v3 Metal/ANE optimization architecture, M4 A/B benchmarks, and runtime flags.
 
 **CI and style**
 
